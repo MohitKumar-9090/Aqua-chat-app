@@ -10,6 +10,7 @@ import 'theme_screen.dart';
 import 'security_screen.dart';
 import 'latest_update_screen.dart';
 import '../../services/version_service.dart';
+import '../main_navigation.dart';
 
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key});
@@ -33,7 +34,20 @@ class SettingsScreen extends StatelessWidget {
         actions: [
           IconButton(
             icon: const Icon(Icons.close),
-            onPressed: () => Navigator.pop(context),
+            onPressed: () {
+              final route = ModalRoute.of(context);
+              if (route != null && route.isCurrent) {
+                if (Navigator.canPop(context)) {
+                  Navigator.pop(context);
+                } else {
+                  // Fallback: switch to Home/Chats tab if we are in IndexedStack
+                  final mainNavState = context.findAncestorStateOfType<MainNavigationState>();
+                  if (mainNavState != null) {
+                    mainNavState.setSelectedIndex(0);
+                  }
+                }
+              }
+            },
           ),
         ],
       ),

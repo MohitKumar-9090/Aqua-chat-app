@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/auth_service.dart';
 import '../services/firestore_service.dart';
 import '../services/presence_service.dart';
@@ -36,6 +38,32 @@ class AuthProvider with ChangeNotifier {
     );
   }
 
+  Future<void> _loadCachedUser(String uid) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final userJson = prefs.getString('cached_user_$uid');
+      if (userJson != null) {
+        final Map<String, dynamic> userMap = jsonDecode(userJson);
+        if (_appUser == null || _appUser!.uid != uid || _appUser!.displayName == 'User') {
+          _appUser = AppUser.fromMap(userMap, uid);
+          _isLoading = false;
+          notifyListeners();
+        }
+      }
+    } catch (e) {
+      debugPrint("Error loading cached user: $e");
+    }
+  }
+
+  Future<void> _cacheUser(AppUser user) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('cached_user_${user.uid}', jsonEncode(user.toMap()));
+    } catch (e) {
+      debugPrint("Error caching user: $e");
+    }
+  }
+
   Future<void> _onAuthStateChanged(User? user) async {
     final platform = kIsWeb ? 'WEB' : 'NATIVE';
     _firebaseUser = user;
@@ -44,12 +72,24 @@ class AuthProvider with ChangeNotifier {
       debugPrint("[PERF_PROFILE] START: Authentication restore");
       final authSw = Stopwatch()..start();
 
-      // Set loading to true while fetching profile
-      _isLoading = true;
-      notifyListeners();
+      // Immediately set placeholder user using firebase properties to avoid blank/loading UI
+      if (_appUser == null || _appUser!.uid != user.uid) {
+        _appUser = AppUser(
+          uid: user.uid,
+          email: user.email ?? '',
+          displayName: user.displayName ?? 'User',
+          photoUrl: user.photoURL,
+          isOnline: true,
+          presenceStatus: 'online',
+        );
+        _isLoading = false;
+        notifyListeners();
+
+        // Load fully-populated profile from SharedPreferences cache in background
+        _loadCachedUser(user.uid);
+      }
 
       // Subscribe to real-time updates for current user profile.
-      // The stream delivers data immediately, so no separate getUserData() call needed.
       _userSubscription?.cancel();
       print("[STARTUP_TRACE_4] [$platform] Subscribing to getUserStream for uid=${user.uid}");
       _userSubscription = _firestoreService.getUserStream(user.uid).listen(
@@ -57,14 +97,19 @@ class AuthProvider with ChangeNotifier {
           print("[STARTUP_TRACE_4] [$platform] getUserStream event received | updatedUserExists=${updatedUser != null} | displayName=${updatedUser?.displayName} | isOnline=${updatedUser?.isOnline}");
           if (updatedUser != null) {
             _appUser = updatedUser;
-            if (_isLoading) {
-              _isLoading = false;
-            }
+            _isLoading = false;
+            notifyListeners();
+            // Cache the latest user profile
+            _cacheUser(updatedUser);
+          } else {
+            _isLoading = false;
             notifyListeners();
           }
         },
         onError: (err) {
           print("[STARTUP_TRACE_4] [$platform] getUserStream ERROR: $err");
+          _isLoading = false;
+          notifyListeners();
         }
       );
       authSw.stop();
@@ -98,22 +143,27 @@ class AuthProvider with ChangeNotifier {
     try {
       _setLoading(true);
       UserCredential? result = await _authService.signInWithGoogle();
-      if (result != null && result.user != null) {
-        // Check if user exists in Firestore, if not create
-        AppUser? existing = await _firestoreService.getUserData(
-          result.user!.uid,
-        );
-        if (existing == null) {
-          AppUser newUser = AppUser(
-            uid: result.user!.uid,
-            email: result.user!.email ?? '',
-            displayName: result.user!.displayName ?? 'User',
-            photoUrl: result.user!.photoURL,
-          );
-          await _firestoreService.saveUserData(newUser);
-        }
-      }
       _setLoading(false);
+      if (result != null && result.user != null) {
+        final user = result.user!;
+        // Run check and save operations in parallel/background without blocking Google login completion
+        unawaited(() async {
+          try {
+            AppUser? existing = await _firestoreService.getUserData(user.uid);
+            if (existing == null) {
+              AppUser newUser = AppUser(
+                uid: user.uid,
+                email: user.email ?? '',
+                displayName: user.displayName ?? 'User',
+                photoUrl: user.photoURL,
+              );
+              await _firestoreService.saveUserData(newUser);
+            }
+          } catch (e) {
+            debugPrint("Error checking/saving user in background: $e");
+          }
+        }());
+      }
       return null;
     } on FirebaseAuthException catch (e) {
       _setLoading(false);

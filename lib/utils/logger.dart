@@ -14,9 +14,11 @@ class AppLogger {
   }
 
   static void error(String message, [dynamic error]) {
-    print("ERROR: $message");
-    if (error != null) {
-      print("DETAILS: $error");
+    if (kDebugMode) {
+      print("ERROR: $message");
+      if (error != null) {
+        print("DETAILS: $error");
+      }
     }
   }
 
@@ -26,22 +28,24 @@ class AppLogger {
     Object? output,
     Object? error,
   }) {
-    final frame = _callerFrame(StackTrace.current);
-    final parts = [
-      "CALL_TRACE",
-      "EVENT=$event",
-      "FILE=${frame.file}",
-      "FUNCTION=${frame.function}",
-      "LINE=${frame.line}",
-      "INPUT=${_formatTraceValue(input)}",
-      "OUTPUT=${_formatTraceValue(output)}",
-    ];
+    if (kDebugMode) {
+      final frame = _callerFrame(StackTrace.current);
+      final parts = [
+        "CALL_TRACE",
+        "EVENT=$event",
+        "FILE=${frame.file}",
+        "FUNCTION=${frame.function}",
+        "LINE=${frame.line}",
+        "INPUT=${_formatTraceValue(input)}",
+        "OUTPUT=${_formatTraceValue(output)}",
+      ];
 
-    if (error != null) {
-      parts.add("ERROR=${_formatTraceValue(error)}");
+      if (error != null) {
+        parts.add("ERROR=${_formatTraceValue(error)}");
+      }
+
+      print(parts.join(" "));
     }
-
-    print(parts.join(" "));
   }
 
   static _TraceFrame _callerFrame(StackTrace stackTrace) {
