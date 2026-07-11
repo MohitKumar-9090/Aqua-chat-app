@@ -10,7 +10,30 @@ import 'connection_service.dart';
 class FirestoreService {
   final FirebaseFirestore _db = FirebaseFirestore.instance;
   final Map<String, Stream<AppUser?>> _userStreamCache = {};
+  final Map<String, Stream<String?>> _connectionStatusStreamCache = {};
   Stream<List<AppUser>>? _discoverUsersStreamCache;
+
+  // Update FCM token for push notifications
+  Future<void> updateFCMToken(String uid, String token) async {
+    try {
+      await _db.collection('users').doc(uid).set({
+        'fcmTokens': FieldValue.arrayUnion([token]),
+      }, SetOptions(merge: true));
+    } catch (e) {
+      AppLogger.error("[FirestoreService] updateFCMToken ERROR: $e");
+    }
+  }
+
+  // Remove FCM token (used during logout)
+  Future<void> removeFCMToken(String uid, String token) async {
+    try {
+      await _db.collection('users').doc(uid).update({
+        'fcmTokens': FieldValue.arrayRemove([token]),
+      });
+    } catch (e) {
+      AppLogger.error("[FirestoreService] removeFCMToken ERROR: $e");
+    }
+  }
 
   // Create or update user data
   Future<void> saveUserData(AppUser user) async {
@@ -194,17 +217,30 @@ class FirestoreService {
     String latestPresenceStatus = 'offline';
     StreamSubscription? firestoreSub;
     StreamSubscription? presenceSub;
+    Timer? cancelTimer;
 
     controller.onListen = () {
+      final platform = kIsWeb ? 'WEB' : 'NATIVE';
+      print("[STARTUP_TRACE_4] [$platform] getUserStream() onListen triggered | uid=$uid");
+      if (cancelTimer != null && cancelTimer!.isActive) {
+        cancelTimer!.cancel();
+        print("[STARTUP_TRACE_4] [$platform] getUserStream() cancel timer aborted | uid=$uid");
+        AppLogger.debug(
+          "[FirestoreService] getUserStream() cancel timer aborted for UID: $uid - reusing active subscription",
+        );
+        return;
+      }
       AppLogger.debug(
         "[FirestoreService] getUserStream() cache stream started listening for UID: $uid",
       );
+      print("[STARTUP_TRACE_4] [$platform] Subscribing to Firestore /users/$uid doc snapshots");
       firestoreSub = _db
           .collection('users')
           .doc(uid)
           .snapshots()
           .listen(
             (doc) {
+              print("[STARTUP_TRACE_4] [$platform] Firestore snapshot received | uid=$uid | exists=${doc.exists}");
               if (doc.exists) {
                 latestUser = AppUser.fromMap(doc.data()!, doc.id);
                 controller.add(
@@ -215,18 +251,21 @@ class FirestoreService {
               }
             },
             onError: (e) {
+              print("[STARTUP_TRACE_4] [$platform] Firestore snapshot ERROR | uid=$uid | error=$e");
               AppLogger.error(
                 "[FirestoreService] getUserStream Firestore error for UID: $uid: $e",
               );
             },
           );
 
+      print("[STARTUP_TRACE_5] [$platform] Subscribing to RTDB presence/$uid onValue events");
       presenceSub = FirebaseDatabase.instance
           .ref('presence/$uid')
           .onValue
           .listen(
             (event) {
               final snap = event.snapshot;
+              print("[STARTUP_TRACE_5] [$platform] RTDB presence event received | uid=$uid | exists=${snap.exists} | value=${snap.value}");
               AppLogger.debug(
                 "[FirestoreService] getUserStream() RTDB event path: presence/$uid, exists: ${snap.exists}",
               );
@@ -276,6 +315,7 @@ class FirestoreService {
               }
             },
             onError: (e) {
+              print("[STARTUP_TRACE_5] [$platform] RTDB presence event ERROR | uid=$uid | error=$e");
               AppLogger.error(
                 "[FirestoreService] getUserStream Presence error for UID: $uid: $e",
               );
@@ -285,11 +325,16 @@ class FirestoreService {
 
     controller.onCancel = () {
       AppLogger.debug(
-        "[FirestoreService] getUserStream() cancelled for UID: $uid",
+        "[FirestoreService] getUserStream() scheduled for cancel in 15s for UID: $uid",
       );
-      firestoreSub?.cancel();
-      presenceSub?.cancel();
-      _userStreamCache.remove(uid);
+      cancelTimer = Timer(const Duration(seconds: 15), () {
+        AppLogger.debug(
+          "[FirestoreService] getUserStream() executed cancel for UID: $uid",
+        );
+        firestoreSub?.cancel();
+        presenceSub?.cancel();
+        _userStreamCache.remove(uid);
+      });
     };
 
     final stream = controller.stream;
@@ -402,10 +447,19 @@ class FirestoreService {
 
   // Get stream of connection status between current user and another user
   Stream<String?> getConnectionStatus(String currentUid, String otherUid) {
+    final cacheKey = '${currentUid}_$otherUid';
+    if (_connectionStatusStreamCache.containsKey(cacheKey)) {
+      AppLogger.debug(
+        "[FirestoreService] getConnectionStatus() returning cached stream for: $cacheKey",
+      );
+      return _connectionStatusStreamCache[cacheKey]!;
+    }
+
     final controller = StreamController<String?>.broadcast();
     StreamSubscription? userSub;
     StreamSubscription? sentSub;
     StreamSubscription? receivedSub;
+    Timer? cancelTimer;
 
     void updateStatus(
       DocumentSnapshot? userSnap,
@@ -438,6 +492,13 @@ class FirestoreService {
     QuerySnapshot? lastReceived;
 
     controller.onListen = () {
+      if (cancelTimer != null && cancelTimer!.isActive) {
+        cancelTimer!.cancel();
+        AppLogger.debug(
+          "[FirestoreService] getConnectionStatus() cancel timer aborted for: $cacheKey - reusing active subscription",
+        );
+        return;
+      }
       userSub = _db.collection('users').doc(currentUid).snapshots().listen((
         snap,
       ) {
@@ -467,12 +528,23 @@ class FirestoreService {
     };
 
     controller.onCancel = () {
-      userSub?.cancel();
-      sentSub?.cancel();
-      receivedSub?.cancel();
+      AppLogger.debug(
+        "[FirestoreService] getConnectionStatus() scheduled for cancel in 15s for: $cacheKey",
+      );
+      cancelTimer = Timer(const Duration(seconds: 15), () {
+        AppLogger.debug(
+          "[FirestoreService] getConnectionStatus() executed cancel for: $cacheKey",
+        );
+        userSub?.cancel();
+        sentSub?.cancel();
+        receivedSub?.cancel();
+        _connectionStatusStreamCache.remove(cacheKey);
+      });
     };
 
-    return controller.stream;
+    final stream = controller.stream;
+    _connectionStatusStreamCache[cacheKey] = stream;
+    return stream;
   }
 
   // Accept connection request
@@ -491,7 +563,6 @@ class FirestoreService {
       // 2. Add to each other's connections (Standardized on 'connections' field)
       batch.set(_db.collection('users').doc(request.senderId), {
         'connections': FieldValue.arrayUnion([request.receiverId]),
-        'friendIds': FieldValue.arrayUnion([request.receiverId]),
       }, SetOptions(merge: true));
       batch.set(_db.collection('users').doc(request.receiverId), {
         'connections': FieldValue.arrayUnion([request.senderId]),
@@ -530,6 +601,25 @@ class FirestoreService {
     try {
       await _db.collection('users').doc(uid).update({
         'isOnline': isOnline,
+      });
+    } catch (e) {
+      AppLogger.error("[FirestoreService] updateOnlineStatus ERROR: $e");
+    }
+  }
+
+  // Get stream of connections (friends) for a user
+  Stream<List<AppUser>> getConnections(List<String> connectionIds) {
+    if (connectionIds.isEmpty) {
+      AppLogger.debug(
+        "[FirestoreService] getConnections() empty connectionIds list (Connections query result count: 0)",
+      );
+      return Stream.value([]);
+    }
+
+    AppLogger.debug(
+      "[FirestoreService] getConnections() initialized with ${connectionIds.length} ids: $connectionIds",
+    );
+
     debugPrint("[PERF_PROFILE] START: Connections query");
     final sw = Stopwatch()..start();
     bool isFirstEvent = true;
@@ -649,35 +739,14 @@ class FirestoreService {
   // Remove connection
   Future<void> removeConnection(String uid1, String uid2) async {
     AppLogger.debug(
-      "[FirestoreService] removeConnection between $uid1 and $uid2",
+      "[FirestoreService] removeConnection between $uid1 and $uid2 (delegating to ConnectionService)",
     );
-    final batch = _db.batch();
     try {
-      batch.set(_db.collection('users').doc(uid1), {
-        'connections': FieldValue.arrayRemove([uid2]),
-        'friendIds': FieldValue.arrayRemove([uid2]),
-      }, SetOptions(merge: true));
-      batch.set(_db.collection('users').doc(uid2), {
-        'connections': FieldValue.arrayRemove([uid1]),
-        'friendIds': FieldValue.arrayRemove([uid1]),
-      }, SetOptions(merge: true));
-      batch.set(
-        _db
-            .collection('connections')
-            .doc(ConnectionService.connectionIdFor(uid1, uid2)),
-        {
-          'participants': [uid1, uid2],
-          'participantIds': [uid1, uid2],
-          'status': 'disconnected',
-          'updatedAt': FieldValue.serverTimestamp(),
-          'disconnectedAt': FieldValue.serverTimestamp(),
-        },
-        SetOptions(merge: true),
-      );
-      await batch.commit();
+      await ConnectionService(firestore: _db).removeConnection(uid1, uid2);
       AppLogger.debug("[FirestoreService] removeConnection SUCCESS");
     } catch (e) {
       AppLogger.error("[FirestoreService] removeConnection ERROR: $e");
+      rethrow;
     }
   }
 
