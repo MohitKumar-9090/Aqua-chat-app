@@ -1,126 +1,103 @@
-import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:url_launcher/url_launcher.dart';
-import '../utils/logger.dart';
 
 class VersionService with ChangeNotifier {
-  static const String currentVersion = '1.2.0';
+  static const currentVersion = '1.2.0';
+  static const _repo = 'MohitKumar-9090/Aqua-chat-app';
+  static const _releases = 'https://github.com/$_repo/releases';
+  String latestVersion = '';
+  String apkSize = '';
+  List<String> releaseNotes = [];
+  bool isForceUpdateRequired = false;
+  bool isLoading = true;
+  bool _disposed = false;
+  bool get isUpdateAvailable =>
+      latestVersion.isNotEmpty && newer(latestVersion, currentVersion);
 
-  bool _isUpdateAvailable = false;
-  bool _isForceUpdateRequired = false;
-  String _latestVersion = '1.2.0';
-  String _minimumVersion = '1.0.0';
-  String _apkSize = '18 MB';
-  String _apkUrl = '';
-  List<String> _releaseNotes = [];
-  bool _isLoading = true;
-
-  bool get isUpdateAvailable => _isUpdateAvailable;
-  bool get isForceUpdateRequired => _isForceUpdateRequired;
-  String get latestVersion => _latestVersion;
-  String get minimumVersion => _minimumVersion;
-  String get apkSize => _apkSize;
-  String get apkUrl => _apkUrl;
-  List<String> get releaseNotes => _releaseNotes;
-  bool get isLoading => _isLoading;
-
-  void initialize() {
-    AppLogger.debug("[VersionService] Initializing realtime update check...");
-
-    FirebaseFirestore.instance
-        .collection('appConfig')
-        .doc('version')
-        .snapshots()
-        .listen(
-          (doc) async {
-            try {
-              if (!doc.exists) {
-                AppLogger.debug(
-                  "[VersionService] appConfig/version document NOT FOUND. Creating defaults...",
-                );
-                await FirebaseFirestore.instance
-                    .collection('appConfig')
-                    .doc('version')
-                    .set({
-                      'latestVersion': '1.3.0',
-                      'minimumVersion': '1.0.0',
-                      'apkSize': '18 MB',
-                      'apkUrl':
-                          'https://github.com/your-username/aquachat-apk/releases/download/v1.3.0/aquachat.apk',
-                      'releaseNotes': [
-                        'Bug fixes',
-                        'Performance improvements',
-                        'Improved messaging reliability',
-                      ],
-                    });
-                return;
-              }
-
-              final data = doc.data() ?? {};
-              _latestVersion = data['latestVersion']?.toString() ?? '1.2.0';
-              _minimumVersion = data['minimumVersion']?.toString() ?? '1.0.0';
-              _apkSize = data['apkSize']?.toString() ?? '18 MB';
-              _apkUrl = data['apkUrl']?.toString() ?? '';
-              _releaseNotes = List<String>.from(data['releaseNotes'] ?? []);
-
-              // Compare local version vs database constraints
-              _isForceUpdateRequired =
-                  _compare(currentVersion, _minimumVersion) < 0;
-              _isUpdateAvailable = _compare(currentVersion, _latestVersion) < 0;
-              _isLoading = false;
-
-              AppLogger.debug(
-                "[VersionService] Hydrated: current='$currentVersion', latest='$_latestVersion', "
-                "minimum='$_minimumVersion', force='$_isForceUpdateRequired', available='$_isUpdateAvailable'",
-              );
-
-              notifyListeners();
-            } catch (e) {
-              AppLogger.error("[VersionService] Snapshot process error: $e");
-              _isLoading = false;
-              notifyListeners();
-            }
-          },
-          onError: (e) {
-            AppLogger.error("[VersionService] Realtime listener error: $e");
-            _isLoading = false;
-            notifyListeners();
-          },
-        );
+  static bool newer(String candidate, String installed) {
+    final pattern = RegExp(r'^\d+\.\d+\.\d+$');
+    if (!pattern.hasMatch(candidate) || !pattern.hasMatch(installed))
+      return false;
+    final a = candidate.split('.').map(int.tryParse).toList();
+    final b = installed.split('.').map(int.tryParse).toList();
+    if (a.contains(null) || b.contains(null)) return false;
+    for (var i = 0; i < 3; i++) {
+      if (a[i] != b[i]) return a[i]! > b[i]!;
+    }
+    return false;
   }
 
-  Future<void> launchUpdateUrl() async {
-    if (_apkUrl.isEmpty) {
-      AppLogger.error("[VersionService] launchUpdateUrl: URL is empty!");
-      return;
-    }
-    final Uri uri = Uri.parse(_apkUrl);
-    AppLogger.debug("[VersionService] Launching URL: $_apkUrl");
+  Future<void> initialize() async {
+    final client = Dio(
+      BaseOptions(
+        connectTimeout: const Duration(seconds: 6),
+        receiveTimeout: const Duration(seconds: 8),
+      ),
+    );
     try {
-      if (await canLaunchUrl(uri)) {
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
-      } else {
-        AppLogger.error("[VersionService] Could not launch URL: $_apkUrl");
+      final response = await client.get<Map<String, dynamic>>(
+        'https://api.github.com/repos/$_repo/releases/latest',
+      );
+      final data = response.data!;
+      final tag = data['tag_name'].toString();
+      if (data['draft'] != false ||
+          data['prerelease'] != false ||
+          !RegExp(r'^v\d+\.\d+\.\d+$').hasMatch(tag))
+        return;
+      final asset = (data['assets'] as List).firstWhere(
+        (a) =>
+            a['name'] == 'AquaChat.apk' &&
+            a['state'] == 'uploaded' &&
+            a['browser_download_url'] ==
+                '$_releases/download/$tag/AquaChat.apk' &&
+            a['size'] is int &&
+            a['size'] > 0,
+      );
+      apkSize = '${(asset['size'] / 1048576).toStringAsFixed(1)} MiB';
+      latestVersion = tag.substring(1);
+      releaseNotes = (data['body'] ?? '')
+          .toString()
+          .split('\n')
+          .where((s) => s.trim().isNotEmpty)
+          .take(12)
+          .toList();
+      if (isUpdateAvailable) {
+        final doc = await FirebaseFirestore.instance
+            .doc('appConfig/version')
+            .get()
+            .timeout(const Duration(seconds: 4));
+        final minimum = doc.data()?['minimumVersion']?.toString() ?? '';
+        isForceUpdateRequired =
+            newer(minimum, currentVersion) && !newer(minimum, latestVersion);
       }
-    } catch (e) {
-      AppLogger.error("[VersionService] launchUrl exception: $e");
+    } catch (_) {
+      // Missing metadata must never lock out a user.
+    } finally {
+      client.close();
+      isLoading = false;
+      if (!_disposed) notifyListeners();
     }
   }
 
-  int _compare(String v1, String v2) {
+  Future<bool> launchUpdateUrl() async {
+    final url = isUpdateAvailable
+        ? '$_releases/latest/download/AquaChat.apk'
+        : _releases;
     try {
-      final parts1 = v1.split('.').map((e) => int.tryParse(e) ?? 0).toList();
-      final parts2 = v2.split('.').map((e) => int.tryParse(e) ?? 0).toList();
-
-      for (var i = 0; i < 3; i++) {
-        final p1 = parts1.length > i ? parts1[i] : 0;
-        final p2 = parts2.length > i ? parts2[i] : 0;
-        if (p1 < p2) return -1;
-        if (p1 > p2) return 1;
-      }
-    } catch (e) {
-      AppLogger.error("[VersionService] Version comparison error: $e");
+      return await launchUrl(
+        Uri.parse(url),
+        mode: LaunchMode.externalApplication,
+      );
+    } catch (_) {
+      return false;
     }
-    return 0;
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
   }
 }

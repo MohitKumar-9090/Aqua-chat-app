@@ -398,6 +398,7 @@ class _GroupChatTileState extends State<_GroupChatTile> {
                 MaterialPageRoute(
                   settings: RouteSettings(name: 'chat_detail_${chat.id}'),
                   builder: (_) => ChatDetailScreen(
+                    key: ValueKey('chat_${chat.id}'),
                     chatId: chat.id,
                     otherParticipant: AppUser(
                       uid: 'group_${chat.id}',
@@ -519,7 +520,17 @@ class _DirectChatTileState extends State<_DirectChatTile> {
       ).getUserStream(otherUid),
       builder: (context, userSnapshot) {
         final otherUser = userSnapshot.data;
-        final title = otherUser?.displayName ?? chat.title;
+        final currentUserName = Provider.of<AuthProvider>(context, listen: false).appUser?.displayName ?? '';
+        String title;
+        if (otherUser != null && otherUser.displayName != null && otherUser.displayName!.trim().isNotEmpty) {
+          title = otherUser.displayName!.trim();
+        } else if (chat.title.trim().isNotEmpty && chat.title.trim() != currentUserName.trim()) {
+          title = chat.title.trim();
+        } else if (otherUid.isNotEmpty) {
+          title = otherUid.length >= 6 ? 'User ${otherUid.substring(0, 6)}' : 'User $otherUid';
+        } else {
+          title = 'User';
+        }
         final avatar = otherUser?.photoUrl;
 
         return MouseRegion(
@@ -560,12 +571,17 @@ class _DirectChatTileState extends State<_DirectChatTile> {
               borderRadius: isDark ? borderRadius : BorderRadius.zero,
               child: ListTile(
                 onTap: () {
+                  final canonicalChatId = ChatService.directChatId(
+                    widget.currentUserUid,
+                    otherUid,
+                  );
                   Navigator.push(
                     context,
                     MaterialPageRoute(
-                      settings: RouteSettings(name: 'chat_detail_${chat.id}'),
+                      settings: RouteSettings(name: 'chat_detail_$canonicalChatId'),
                       builder: (_) => ChatDetailScreen(
-                        chatId: chat.id,
+                        key: ValueKey('chat_${canonicalChatId}_$otherUid'),
+                        chatId: canonicalChatId,
                         otherParticipant:
                             otherUser ??
                             AppUser(

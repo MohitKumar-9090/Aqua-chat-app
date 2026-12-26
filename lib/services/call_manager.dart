@@ -319,7 +319,7 @@ class CallManager extends ChangeNotifier {
         try {
           entryToRemove.remove();
         } catch (e) {
-          debugPrint('Error removing overlay entry in stopCall: $e');
+          AppLogger.debug('Error removing overlay entry in stopCall: $e');
         }
       }
       if (routeToRemove != null && navigatorKey.currentState != null && routeWasPushed) {

@@ -1,11 +1,66 @@
 const { onDocumentCreated } = require("firebase-functions/v2/firestore");
-const { onValueUpdated, onValueCreated } = require("firebase-functions/v2/database");
+const { onValueUpdated, onValueCreated, onValueDeleted } = require("firebase-functions/v2/database");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const admin = require("firebase-admin");
 
 admin.initializeApp();
 
 const db = admin.firestore();
+
+const notificationEvents = db.collection("_notificationEvents");
+
+function isInvalidTokenError(error) {
+  return error && (
+    error.code === "messaging/invalid-registration-token" ||
+    error.code === "messaging/registration-token-not-registered"
+  );
+}
+
+async function pushTokens(user) {
+  const device = await user.ref.collection("private").doc("push").get();
+  return [...new Set([...(user.get("fcmTokens") || []), ...(device.get("fcmTokens") || [])])].slice(-20);
+}
+
+async function removeInvalidTokens(uid, tokens, response) {
+  const invalidTokens = response.responses
+    .map((result, index) => (!result.success && isInvalidTokenError(result.error) ? tokens[index] : null))
+    .filter(Boolean);
+  if (invalidTokens.length) {
+    const account = db.collection("users").doc(uid);
+    await account.collection("private").doc("push").set({ fcmTokens: admin.firestore.FieldValue.arrayRemove(...invalidTokens) }, { merge:true });
+    await account.update({
+      fcmTokens: admin.firestore.FieldValue.arrayRemove(...invalidTokens),
+    });
+  }
+}
+
+// Firebase event delivery is at-least-once.  This ledger makes the push side
+// effect idempotent without exposing the records to clients.
+async function claimNotificationEvent(id, metadata) {
+  const ref = notificationEvents.doc(id);
+  const now = Date.now();
+  return db.runTransaction(async (transaction) => {
+    const existing = await transaction.get(ref);
+    if (existing.exists) {
+      const event = existing.data();
+      // A retry after a crash needs to take over a stale processing claim, but
+      // a concurrent at-least-once delivery must not send twice immediately.
+      const isStale = event.status !== "sent" &&
+        (event.claimedAtMs || 0) < now - 2 * 60 * 1000;
+      if (!isStale) return false;
+    }
+    transaction.set(ref, {
+      ...metadata,
+      status: "processing",
+      claimedAtMs: now,
+      attempts: admin.firestore.FieldValue.increment(1),
+      createdAt: existing.exists ?
+        existing.data().createdAt || admin.firestore.FieldValue.serverTimestamp() :
+        admin.firestore.FieldValue.serverTimestamp(),
+    }, { merge: true });
+    return true;
+  });
+}
 
 function connectionIdFor(uidA, uidB) {
   return [uidA, uidB].sort().join("_");
@@ -15,14 +70,17 @@ function connectionIdFor(uidA, uidB) {
  * Triggered when a new message is written to a chat.
  * Updates unread counts, increments notification metrics, and pushes FCM alerts.
  */
-exports.onNewMessage = onDocumentCreated("chats/{chatId}/messages/{messageId}", async (event) => {
+exports.onNewMessage = onDocumentCreated({
+  document: "chats/{chatId}/messages/{messageId}",
+  retry: true,
+}, async (event) => {
   const data = event.data.data();
   if (!data) return;
 
   const type = data.type || "text";
   // Skip notifications for events, calls, and deleted message updates
   if (type === "deleted" || type === "call" || type === "event") {
-    console.log(`Skipping notification for message type: ${type}`);
+    console.log('[Aqua Chat] Notification or cleanup event.');
     return;
   }
 
@@ -31,11 +89,22 @@ exports.onNewMessage = onDocumentCreated("chats/{chatId}/messages/{messageId}", 
   const senderId = data.senderId;
   const body = data.body || "";
 
+  if (!senderId) {
+    console.warn('[Aqua Chat] Notification or cleanup event.');
+    return;
+  }
+
+  const eventId = `message_${messageId}`;
+  if (!await claimNotificationEvent(eventId, { type: "chat", chatId, messageId })) {
+    console.log('[Aqua Chat] Notification or cleanup event.');
+    return;
+  }
+
   try {
     // 1. Fetch Chat Document to identify participants and titles
     const chatDoc = await db.collection("chats").doc(chatId).get();
     if (!chatDoc.exists) {
-      console.error(`Chat doc not found: ${chatId}`);
+      console.error('[Aqua Chat] Notification or cleanup event.');
       return;
     }
 
@@ -45,6 +114,12 @@ exports.onNewMessage = onDocumentCreated("chats/{chatId}/messages/{messageId}", 
     const chatTitle = chatData.title || "AquaChat";
     const chatType = chatData.type || "direct";
 
+    if (!participantIds.includes(senderId)) {
+      console.warn('[Aqua Chat] Notification or cleanup event.');
+      await notificationEvents.doc(eventId).update({ status: "ignored" });
+      return;
+    }
+
     if (chatType === "direct") {
       const otherUid = participantIds.find((uid) => uid !== senderId);
       if (!otherUid) return;
@@ -53,7 +128,7 @@ exports.onNewMessage = onDocumentCreated("chats/{chatId}/messages/{messageId}", 
         .doc(connectionIdFor(senderId, otherUid))
         .get();
       if (connectionDoc.exists && connectionDoc.data().status !== "connected") {
-        console.log(`Skipping notification for disconnected chat ${chatId}`);
+        console.log('[Aqua Chat] Notification or cleanup event.');
         return;
       }
     }
@@ -83,29 +158,35 @@ exports.onNewMessage = onDocumentCreated("chats/{chatId}/messages/{messageId}", 
       if (!recipientUserDoc.exists) continue;
 
       const recipientData = recipientUserDoc.data();
-      const fcmTokens = recipientData.fcmTokens || [];
+      const fcmTokens = await pushTokens(recipientUserDoc);
       if (fcmTokens.length === 0) continue;
 
       const truncatedBody = body.length > 200 ? body.substring(0, 200) + "..." : body;
-      const notificationTitle = chatType === "direct" ? senderName : chatTitle;
-      const notificationBody = chatType === "direct" ? truncatedBody : `${senderName}: ${truncatedBody}`;
+      const showPreview = recipientData.notificationPreview !== false;
+      const notificationTitle = showPreview ? (chatType === "direct" ? senderName : chatTitle) : "AquaChat";
+      const notificationBody = showPreview ?
+        (chatType === "direct" ? truncatedBody : `${senderName}: ${truncatedBody}`) :
+        "New message";
 
+      // A high-priority data message is required for the client-owned rich
+      // notification (grouping and RemoteInput). It is not a promise that an
+      // Android device force-stopped by the user, or an aggressive OEM power
+      // manager, will run application code; see the client limitations doc.
       const payload = {
-        notification: {
-          title: notificationTitle,
-          body: notificationBody,
-        },
         data: {
           type: "chat",
+          eventId,
           chatId: chatId,
           messageId: messageId,
           senderId: senderId,
           senderName: senderName,
           senderPhotoUrl: senderPhotoUrl,
-          body: truncatedBody,
+          title: notificationTitle,
+          body: notificationBody,
           messageType: type,
           chatType: chatType,
           chatTitle: chatTitle,
+          preview: showPreview ? "true" : "false",
           silent: isMuted ? "true" : "false",
         },
       };
@@ -113,53 +194,25 @@ exports.onNewMessage = onDocumentCreated("chats/{chatId}/messages/{messageId}", 
       // Send message to all tokens for this user
       const response = await admin.messaging().sendEachForMulticast({
         tokens: fcmTokens,
-        notification: payload.notification,
         data: payload.data,
         android: {
           priority: "high",
-          notification: {
-            sound: "default",
-            clickAction: "FLUTTER_NOTIFICATION_CLICK",
-            channelId: "messages_channel",
-          },
-        },
-        apns: {
-          payload: {
-            aps: {
-              alert: {
-                title: payload.notification.title,
-                body: payload.notification.body,
-              },
-              sound: "default",
-              badge: 1,
-            },
-          },
+          ttl: 86400000,
         },
       });
 
-      // Cleanup expired or unregistered tokens
-      const tokensToRemove = [];
-      response.responses.forEach((resp, index) => {
-        if (!resp.success) {
-          const errorCode = resp.error.code;
-          if (
-            errorCode === "messaging/invalid-registration-token" ||
-            errorCode === "messaging/registration-token-not-registered"
-          ) {
-            tokensToRemove.push(fcmTokens[index]);
-          }
-        }
-      });
-
-      if (tokensToRemove.length > 0) {
-        console.log(`Removing ${tokensToRemove.length} invalid tokens for user: ${recipientUid}`);
-        await db.collection("users").doc(recipientUid).update({
-          fcmTokens: admin.firestore.FieldValue.arrayRemove(...tokensToRemove),
-        });
-      }
+      await removeInvalidTokens(recipientUid, fcmTokens, response);
     }
+    await notificationEvents.doc(eventId).update({
+      status: "sent",
+      sentAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
   } catch (error) {
-    console.error("Error sending message notifications: ", error);
+    await notificationEvents.doc(eventId).update({
+      status: "failed", error: String(error).slice(0, 240),
+    }).catch(() => {});
+    console.error('[Aqua Chat] Notification or cleanup event.');
+    throw error;
   }
 });
 
@@ -169,7 +222,7 @@ exports.onNewMessage = onDocumentCreated("chats/{chatId}/messages/{messageId}", 
  */
 exports.onPresenceChange = onValueUpdated("presence/{uid}", async (event) => {
   const uid = event.params.uid;
-  console.log(`Presence changed for ${uid}; delivery receipts are updated by message receipt handlers.`);
+  console.log('[Aqua Chat] Notification or cleanup event.');
 });
 
 /**
@@ -178,7 +231,7 @@ exports.onPresenceChange = onValueUpdated("presence/{uid}", async (event) => {
  */
 exports.cleanupExpiredStatuses = onSchedule("every 60 minutes", async (event) => {
   const now = admin.firestore.Timestamp.now();
-  console.log(`Starting status cleanup job at ${now.toDate().toISOString()}`);
+  console.log('[Aqua Chat] Notification or cleanup event.');
 
   try {
     const expiredSnap = await db.collection("statuses").where("expiresAt", "<", now).limit(500).get();
@@ -193,9 +246,9 @@ exports.cleanupExpiredStatuses = onSchedule("every 60 minutes", async (event) =>
     });
 
     await batch.commit();
-    console.log(`Successfully deleted ${expiredSnap.size} expired statuses.`);
+    console.log('[Aqua Chat] Notification or cleanup event.');
   } catch (error) {
-    console.error("Error during status cleanup job: ", error);
+    console.error("Error during status cleanup job: ");
   }
 });
 
@@ -203,88 +256,114 @@ exports.cleanupExpiredStatuses = onSchedule("every 60 minutes", async (event) =>
  * Triggered when a call trigger is written to the RTDB /userIncoming/{uid}/{callId}.
  * Sends a high-priority FCM call message to wake up the recipient device.
  */
-exports.onIncomingCall = onValueCreated("userIncoming/{uid}/{callId}", async (event) => {
-  const data = event.data.val();
-  if (!data) return;
-
+exports.onIncomingCall = onValueCreated({
+  ref: "userIncoming/{uid}/{callId}",
+  retry: true,
+}, async (event) => {
   const uid = event.params.uid;
   const callId = event.params.callId;
-  const callerId = data.from;
-  const callerName = data.callerName || "AquaChat User";
-  const type = data.type || "audio"; // audio or video
-  const isVideo = (type === "video" || data.callType === "video") ? "true" : "false";
-  const sdp = data.offer ? data.offer.sdp : "";
+  const eventId = `call_${callId}`;
+  if (!await claimNotificationEvent(eventId, { type: "call", callId, recipientUid: uid })) {
+    console.log('[Aqua Chat] Notification or cleanup event.');
+    return;
+  }
+
+  // Read the authoritative signalling record.  The trigger payload is client
+  // writable and must not be trusted for caller identity or call state.
+  const callSnapshot = await admin.database().ref(`calls/${callId}`).once("value");
+  const call = callSnapshot.val();
+  if (!call || call.status !== "ringing" || call.receiverId !== uid || !call.from) {
+    await notificationEvents.doc(eventId).update({ status: "ignored" });
+    return;
+  }
+
+  const callerId = call.from;
+  const callerDoc = await db.collection("users").doc(callerId).get();
+  const caller = callerDoc.exists ? callerDoc.data() : {};
+  const callerName = caller.displayName || call.callerName || "AquaChat User";
+  const callerPhotoUrl = caller.photoUrl || "";
+  const type = call.type || "audio";
+  const isVideo = (type === "video" || call.callType === "video") ? "true" : "false";
 
   try {
     const recipientUserDoc = await db.collection("users").doc(uid).get();
     if (!recipientUserDoc.exists) return;
 
     const recipientData = recipientUserDoc.data();
-    const fcmTokens = recipientData.fcmTokens || [];
+    const fcmTokens = await pushTokens(recipientUserDoc);
     if (fcmTokens.length === 0) return;
-
-    const titleText = isVideo === "true" ? "Incoming Video Call" : "Incoming Voice Call";
-    const bodyText = `from ${callerName}`;
 
     const response = await admin.messaging().sendEachForMulticast({
       tokens: fcmTokens,
-      notification: {
-        title: titleText,
-        body: bodyText,
-      },
       data: {
         type: "call",
+        eventId: eventId,
         callId: callId,
         callerId: callerId,
         callerName: callerName,
+        callerPhotoUrl: callerPhotoUrl,
         isVideo: isVideo,
-        sdp: sdp,
       },
       android: {
         priority: "high",
-        notification: {
-          sound: "default",
-          clickAction: "FLUTTER_NOTIFICATION_CLICK",
-          channelId: "calls_channel",
-        },
-      },
-      apns: {
-        payload: {
-          aps: {
-            alert: {
-              title: titleText,
-              body: bodyText,
-            },
-            sound: "default",
-            badge: 1,
-          },
-        },
+        ttl: 30000,
       },
     });
 
-    console.log(`Successfully sent incoming call notification to user: ${uid}`);
+    console.log('[Aqua Chat] Notification or cleanup event.');
 
-    // Cleanup expired tokens
-    const tokensToRemove = [];
-    response.responses.forEach((resp, index) => {
-      if (!resp.success) {
-        const errorCode = resp.error.code;
-        if (
-          errorCode === "messaging/invalid-registration-token" ||
-          errorCode === "messaging/registration-token-not-registered"
-        ) {
-          tokensToRemove.push(fcmTokens[index]);
-        }
-      }
+    await removeInvalidTokens(uid, fcmTokens, response);
+    await notificationEvents.doc(eventId).update({
+      status: "sent",
+      sentAt: admin.firestore.FieldValue.serverTimestamp(),
     });
-
-    if (tokensToRemove.length > 0) {
-      console.log(`Removing ${tokensToRemove.length} invalid tokens for user: ${uid}`);
-      await db.collection("users").doc(uid).update({
-        fcmTokens: admin.firestore.FieldValue.arrayRemove(...tokensToRemove),
-      });
-    }
   } catch (error) {
-    console.error("Error sending incoming call notification: ", error);
+    await notificationEvents.doc(eventId).update({
+      status: "failed", error: String(error).slice(0, 240),
+    }).catch(() => {});
+    console.error('[Aqua Chat] Notification or cleanup event.');
+    throw error;
+  }
+});
+
+/** Cancels a ringing notification as soon as its RTDB trigger is cleared. */
+exports.onIncomingCallCleared = onValueDeleted({
+  ref: "userIncoming/{uid}/{callId}",
+  retry: true,
+}, async (event) => {
+  const uid = event.params.uid;
+  const callId = event.params.callId;
+  const eventId = `call_cancel_${callId}`;
+  if (!await claimNotificationEvent(eventId, { type: "call_cancel", callId, recipientUid: uid })) {
+    return;
+  }
+  try {
+    // Accepting a call intentionally clears the trigger too. Do not race an
+    // accepted WebRTC session with a stale cancellation notification.
+    const callSnapshot = await admin.database().ref(`calls/${callId}`).once("value");
+    if (callSnapshot.exists() && callSnapshot.val().status === "accepted") {
+      await notificationEvents.doc(eventId).update({ status: "ignored" });
+      return;
+    }
+    const user = await db.collection("users").doc(uid).get();
+    const tokens = user.exists ? await pushTokens(user) : [];
+    if (tokens.length) {
+      const response = await admin.messaging().sendEachForMulticast({
+        tokens,
+        data: { type: "call_cancel", eventId, callId },
+        android: { priority: "high", ttl: 30000 },
+      });
+      await removeInvalidTokens(uid, tokens, response);
+    }
+    await notificationEvents.doc(eventId).update({
+      status: "sent",
+      sentAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+  } catch (error) {
+    await notificationEvents.doc(eventId).update({
+      status: "failed", error: String(error).slice(0, 240),
+    }).catch(() => {});
+    console.error('[Aqua Chat] Notification or cleanup event.');
+    throw error;
   }
 });

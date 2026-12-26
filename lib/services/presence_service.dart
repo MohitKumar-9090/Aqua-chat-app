@@ -19,7 +19,7 @@ class PresenceService {
   /// so the user goes offline automatically on crash/close.
   Future<void> configurePresence(String uid) async {
     final platform = kIsWeb ? 'WEB' : 'NATIVE';
-    print("[STARTUP_TRACE_6] [$platform] configurePresence() started | uid=$uid");
+    AppLogger.debug("[STARTUP_TRACE_6] [$platform] configurePresence() started | uid=$uid");
     AppLogger.debug(
       "[PresenceService] configurePresence() started for UID: $uid",
     );
@@ -27,7 +27,7 @@ class PresenceService {
     final presenceRef = _rtdb.ref('presence/$uid');
 
     try {
-      print("[STARTUP_TRACE_16] [$platform] Registering onDisconnect callback | uid=$uid | path=presence/$uid");
+      AppLogger.debug("[STARTUP_TRACE_16] [$platform] Registering onDisconnect callback | uid=$uid | path=presence/$uid");
       AppLogger.debug(
         "[PresenceService] Registering onDisconnect callback for UID: $uid at RTDB path: /presence/$uid",
       );
@@ -50,9 +50,9 @@ class PresenceService {
 
       try {
         await presenceRef.onDisconnect().set(disconnectData);
-        print("[STARTUP_TRACE_16] [$platform] Registering onDisconnect callback SUCCEEDED | uid=$uid");
+        AppLogger.debug("[STARTUP_TRACE_16] [$platform] Registering onDisconnect callback SUCCEEDED | uid=$uid");
       } catch (de) {
-        print("[STARTUP_TRACE_16] [$platform] Registering onDisconnect callback FAILED | uid=$uid | error=$de");
+        AppLogger.debug("[STARTUP_TRACE_16] [$platform] Registering onDisconnect callback FAILED | uid=$uid | error=$de");
       }
 
       final onlineData = {
@@ -71,15 +71,15 @@ class PresenceService {
         },
       };
 
-      print("[STARTUP_TRACE_6] [$platform] Writing presence to RTDB and Firestore in parallel | uid=$uid");
+      AppLogger.debug("[STARTUP_TRACE_6] [$platform] Writing presence to RTDB and Firestore in parallel | uid=$uid");
       AppLogger.debug(
         "[PresenceService] Writing presence to RTDB and Firestore in parallel for UID: $uid",
       );
       await Future.wait([
         presenceRef.set(onlineData).then((_) {
-          print("[STARTUP_TRACE_6] [$platform] RTDB presence write SUCCEEDED | uid=$uid");
+          AppLogger.debug("[STARTUP_TRACE_6] [$platform] RTDB presence write SUCCEEDED | uid=$uid");
         }).catchError((err) {
-          print("[STARTUP_TRACE_6] [$platform] RTDB presence write FAILED | uid=$uid | error=$err");
+          AppLogger.debug("[STARTUP_TRACE_6] [$platform] RTDB presence write FAILED | uid=$uid | error=$err");
           throw err;
         }),
         _firestore.collection('users').doc(uid).update({
@@ -97,19 +97,19 @@ class PresenceService {
             'lastActive': FieldValue.serverTimestamp(),
           },
         }).then((_) {
-          print("[STARTUP_TRACE_6] [$platform] Firestore presence write SUCCEEDED | uid=$uid");
+          AppLogger.debug("[STARTUP_TRACE_6] [$platform] Firestore presence write SUCCEEDED | uid=$uid");
         }).catchError((err) {
-          print("[STARTUP_TRACE_6] [$platform] Firestore presence write FAILED | uid=$uid | error=$err");
+          AppLogger.debug("[STARTUP_TRACE_6] [$platform] Firestore presence write FAILED | uid=$uid | error=$err");
           throw err;
         }),
       ]);
 
-      print("[STARTUP_TRACE_6] [$platform] configurePresence() SUCCEEDED | uid=$uid");
+      AppLogger.debug("[STARTUP_TRACE_6] [$platform] configurePresence() SUCCEEDED | uid=$uid");
       AppLogger.debug(
         "[PresenceService] configurePresence() SUCCESS for UID: $uid",
       );
     } catch (e) {
-      print("[STARTUP_TRACE_6] [$platform] configurePresence() FAILED | uid=$uid | error=$e");
+      AppLogger.debug("[STARTUP_TRACE_6] [$platform] configurePresence() FAILED | uid=$uid | error=$e");
       AppLogger.error("[PresenceService] configurePresence() ERROR: $e");
     }
   }

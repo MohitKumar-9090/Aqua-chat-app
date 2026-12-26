@@ -6,6 +6,10 @@ class ConnectionRequestModel {
   final String receiverId;
   final String status; // 'pending', 'accepted', 'rejected'
   final DateTime createdAt;
+  final String? senderName;
+  final String? senderUsername;
+  final String? senderPhotoUrl;
+  final String? senderBio;
 
   ConnectionRequestModel({
     required this.id,
@@ -13,17 +17,27 @@ class ConnectionRequestModel {
     required this.receiverId,
     required this.status,
     required this.createdAt,
+    this.senderName,
+    this.senderUsername,
+    this.senderPhotoUrl,
+    this.senderBio,
   });
 
   factory ConnectionRequestModel.fromMap(Map<String, dynamic> data, String id) {
     return ConnectionRequestModel(
       id: id,
-      senderId: data['senderId'] ?? '',
-      receiverId: data['receiverId'] ?? '',
-      status: data['status'] ?? 'pending',
+      senderId: data['senderId']?.toString() ?? '',
+      receiverId: data['receiverId']?.toString() ?? '',
+      status: data['status']?.toString() ?? 'pending',
       createdAt: (data['createdAt'] is Timestamp)
           ? (data['createdAt'] as Timestamp).toDate()
-          : DateTime.now(),
+          : (data['createdAt'] is String
+              ? DateTime.tryParse(data['createdAt']) ?? DateTime.now()
+              : DateTime.now()),
+      senderName: data['senderName']?.toString() ?? data['senderDisplayName']?.toString(),
+      senderUsername: data['senderUsername']?.toString() ?? data['senderHandle']?.toString(),
+      senderPhotoUrl: data['senderPhotoUrl']?.toString() ?? data['senderProfilePic']?.toString(),
+      senderBio: data['senderBio']?.toString(),
     );
   }
 
@@ -33,6 +47,10 @@ class ConnectionRequestModel {
       'receiverId': receiverId,
       'status': status,
       'createdAt': FieldValue.serverTimestamp(),
+      if (senderName != null) 'senderName': senderName,
+      if (senderUsername != null) 'senderUsername': senderUsername,
+      if (senderPhotoUrl != null) 'senderPhotoUrl': senderPhotoUrl,
+      if (senderBio != null) 'senderBio': senderBio,
     };
   }
 }

@@ -71,13 +71,19 @@ class AppUser {
         data['profileImage'] ??
         data['imageUrl'];
 
-    // UPDATED: Production source of truth for connections is 'connections'
-    List<String> friends = _parseStringList(
-      data['connections'] ??
-          data['friendIds'] ??
-          data['contacts'] ??
-          data['connectedUsers'],
-    );
+    // Source of truth for connections: union of connections and legacy fields
+    final Set<String> friendsSet = {};
+    for (final key in ['connections', 'friendIds', 'contacts', 'connectedUsers']) {
+      final val = data[key];
+      if (val is List) {
+        for (final item in val) {
+          if (item != null && item.toString().trim().isNotEmpty) {
+            friendsSet.add(item.toString().trim());
+          }
+        }
+      }
+    }
+    List<String> friends = friendsSet.toList();
 
     // UPDATED: Production source of truth for presence
     final lastSeenData =
@@ -111,7 +117,7 @@ class AppUser {
       lastSeen: lastSeen,
       createdAt: _parseDateTime(data['createdAt']),
       friendIds: friends,
-      themeMode: data['themeMode'] ?? 'light',
+      themeMode: data['themeMode'] ?? data['settings']?['theme'] ?? 'light',
       blockedUsers: _parseStringList(data['blocked'] ?? data['blockedUsers']),
       blockedBy: _parseStringList(data['blockedBy']),
       statusPrivacy: data['statusPrivacy'] ?? 'everyone',
@@ -146,7 +152,6 @@ class AppUser {
       'themeMode': themeMode,
       'blocked': blockedUsers,
       'blockedUsers': blockedUsers,
-      'blockedBy': blockedBy,
       'statusPrivacy': statusPrivacy,
       'statusPrivacyAllowedUids': statusPrivacyAllowedUids,
     };
@@ -154,4 +159,6 @@ class AppUser {
 
   bool get isOnCall => presenceStatus == 'onCall';
   bool get isRecordingAudio => presenceStatus == 'recordingAudio';
+  List<String> get connections => friendIds;
+  bool hasContact(String otherUid) => friendIds.contains(otherUid);
 }

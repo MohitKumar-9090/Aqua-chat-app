@@ -1,5 +1,13 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
+int? _parseClientCreatedAt(dynamic value) {
+  if (value == null) return null;
+  if (value is int) return value;
+  if (value is String) return int.tryParse(value);
+  if (value is double) return value.toInt();
+  return null;
+}
+
 DateTime? _parseDateTime(dynamic value) {
   if (value == null) return null;
   if (value is Timestamp) return value.toDate();
@@ -19,10 +27,13 @@ class MessageModel {
   final String? fileName;
   final DateTime createdAt;
   final int? clientCreatedAt;
+  final DateTime? editedAt;
   final bool isDeleted;
   final String? deletedBy;
   final DateTime? deletedAt;
   final List<String> deletedFor;
+  final String? chatId;
+  final String? receiverId;
 
   // Read Receipts (Production Schema)
   final bool sent;
@@ -43,6 +54,7 @@ class MessageModel {
   final String? replyToType;
 
   // Reactions map (uid -> emoji)
+  final Map<String, String> responses;
   final Map<String, String> reactions;
 
   MessageModel({
@@ -55,10 +67,13 @@ class MessageModel {
     this.fileName,
     required this.createdAt,
     this.clientCreatedAt,
+    this.editedAt,
     this.isDeleted = false,
     this.deletedBy,
     this.deletedAt,
     this.deletedFor = const [],
+    this.chatId,
+    this.receiverId,
     this.sent = true,
     this.delivered = false,
     this.seen = false,
@@ -73,6 +88,7 @@ class MessageModel {
     this.replyToBody,
     this.replyToName,
     this.replyToType,
+    this.responses = const {},
     this.reactions = const {},
   });
 
@@ -89,35 +105,53 @@ class MessageModel {
       body: data['body'] ?? '',
       mediaUrl: data['mediaUrl'],
       fileName: data['fileName'],
-      createdAt: (data['createdAt'] is Timestamp)
-          ? (data['createdAt'] as Timestamp).toDate()
-          : (data['createdAt'] is String
-                ? DateTime.parse(data['createdAt'])
-                : DateTime.now()),
-      clientCreatedAt: data['clientCreatedAt'],
-      isDeleted: data['isDeleted'] == true || data['type'] == 'deleted',
+      createdAt:
+          _parseDateTime(data['createdAt']) ??
+          (data['clientCreatedAt'] != null
+              ? DateTime.fromMillisecondsSinceEpoch(
+                  _parseClientCreatedAt(data['clientCreatedAt']) ??
+                      DateTime.now().millisecondsSinceEpoch,
+                )
+              : DateTime.now()),
+      clientCreatedAt: _parseClientCreatedAt(data['clientCreatedAt']),
+      editedAt: _parseDateTime(data['editedAt']),
+      isDeleted:
+          data['deletedForEveryone'] == true ||
+          data['isDeleted'] == true ||
+          data['type'] == 'deleted',
       deletedBy: data['deletedBy'],
       deletedAt: _parseDateTime(data['deletedAt']),
       deletedFor: List<String>.from(data['deletedFor'] ?? []),
+      chatId: data['chatId']?.toString() ?? data['chat']?.toString(),
+      receiverId:
+          data['receiverId']?.toString() ?? data['recipientId']?.toString(),
       sent: sentOverride ?? data['sent'] ?? true,
-      status: data['status']?.toString() ?? _deriveStatus(data),
+      status: _deriveStatus(data),
       sentAt: _parseDateTime(data['sentAt']),
       delivered:
-          data['delivered'] == true ||
-          (data['deliveredTo'] is List && (data['deliveredTo'] as List).isNotEmpty),
+          data['delivered'] == true || (_peerReceipt(data, 'deliveredTo')),
       seen:
           data['seen'] == true ||
-          (data['seenBy'] is List && (data['seenBy'] as List).isNotEmpty) ||
-          (data['readBy'] is List && (data['readBy'] as List).isNotEmpty),
+          (_peerReceipt(data, 'seenBy')) ||
+          (_peerReceipt(data, 'readBy')),
       deliveredTo: List<String>.from(data['deliveredTo'] ?? []),
       seenBy: List<String>.from(data['seenBy'] ?? []),
       readBy: List<String>.from(data['readBy'] ?? []),
       deliveredAt: _parseDateTime(data['deliveredAt']),
       seenAt: _parseDateTime(data['seenAt']),
-      replyToId: data['replyToId'] ?? (data['replyTo'] is Map ? data['replyTo']['messageId'] : null),
-      replyToBody: data['replyToBody'] ?? (data['replyTo'] is Map ? data['replyTo']['body'] : null),
-      replyToName: data['replyToName'] ?? (data['replyTo'] is Map ? data['replyTo']['senderName'] : null),
-      replyToType: data['replyToType'] ?? (data['replyTo'] is Map ? data['replyTo']['type'] : null),
+      replyToId:
+          data['replyToId'] ??
+          (data['replyTo'] is Map ? data['replyTo']['messageId'] : null),
+      replyToBody:
+          data['replyToBody'] ??
+          (data['replyTo'] is Map ? data['replyTo']['body'] : null),
+      replyToName:
+          data['replyToName'] ??
+          (data['replyTo'] is Map ? data['replyTo']['senderName'] : null),
+      replyToType:
+          data['replyToType'] ??
+          (data['replyTo'] is Map ? data['replyTo']['type'] : null),
+      responses: Map<String, String>.from(data['responses'] ?? {}),
       reactions: Map<String, String>.from(data['reactions'] ?? {}),
     );
   }
@@ -126,6 +160,9 @@ class MessageModel {
     return {
       'senderId': senderId,
       'senderName': senderName,
+      if (chatId != null && chatId!.isNotEmpty) 'chatId': chatId,
+      if (receiverId != null && receiverId!.isNotEmpty)
+        'receiverId': receiverId,
       'type': type,
       'body': body,
       'mediaUrl': mediaUrl ?? '',
@@ -133,6 +170,7 @@ class MessageModel {
       'createdAt': Timestamp.fromDate(createdAt),
       'clientCreatedAt':
           clientCreatedAt ?? DateTime.now().millisecondsSinceEpoch,
+      'deletedForEveryone': isDeleted,
       'isDeleted': isDeleted,
       'deletedBy': deletedBy,
       'deletedAt': deletedAt != null ? Timestamp.fromDate(deletedAt!) : null,
@@ -153,13 +191,15 @@ class MessageModel {
       'replyToBody': replyToBody,
       'replyToName': replyToName,
       'replyToType': replyToType,
-      'replyTo': replyToId != null ? {
-        'messageId': replyToId,
-        'senderId': '',
-        'senderName': replyToName ?? '',
-        'type': replyToType ?? 'text',
-        'body': replyToBody ?? '',
-      } : null,
+      'replyTo': replyToId != null
+          ? {
+              'messageId': replyToId,
+              'senderId': '',
+              'senderName': replyToName ?? '',
+              'type': replyToType ?? 'text',
+              'body': replyToBody ?? '',
+            }
+          : null,
       'reactions': reactions,
     };
   }
@@ -178,17 +218,21 @@ class MessageModel {
 }
 
 String _deriveStatus(Map<String, dynamic> data) {
-  final seenBy = data['seenBy'];
-  final readBy = data['readBy'];
-  final deliveredTo = data['deliveredTo'];
   if (data['seen'] == true ||
-      (seenBy is List && seenBy.isNotEmpty) ||
-      (readBy is List && readBy.isNotEmpty)) {
+      (_peerReceipt(data, 'seenBy')) ||
+      (_peerReceipt(data, 'readBy'))) {
     return 'seen';
   }
-  if (data['delivered'] == true ||
-      (deliveredTo is List && deliveredTo.isNotEmpty)) {
+  if (data['delivered'] == true || (_peerReceipt(data, 'deliveredTo'))) {
     return 'delivered';
   }
-  return 'sent';
+  return data['status']?.toString() ?? 'sent';
+}
+
+bool _peerReceipt(Map<String, dynamic> data, String key) {
+  final users = data[key];
+  return users is List &&
+      users.any(
+        (uid) => uid is String && uid.isNotEmpty && uid != data['senderId'],
+      );
 }

@@ -14,6 +14,7 @@ class LatestUpdateScreen extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final isUpdateAvailable = versionService.isUpdateAvailable;
 
+    final unavailable = !versionService.isLoading && versionService.latestVersion.isEmpty;
     return Scaffold(
       appBar: AppBar(
         flexibleSpace: AppTheme.appBarGlass(context),
@@ -21,7 +22,7 @@ class LatestUpdateScreen extends StatelessWidget {
       ),
       body: versionService.isLoading
           ? const Center(child: CircularProgressIndicator())
-          : SingleChildScrollView(
+          : unavailable ? Center(child: Padding(padding: const EdgeInsets.all(24), child: Column(mainAxisSize: MainAxisSize.min, children: [const Text('No verified update information is available. Check GitHub Releases for details.', textAlign: TextAlign.center), TextButton(onPressed: () async { final opened = await versionService.launchUpdateUrl(); if (!opened && context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No browser could open GitHub Releases.'))); }, child: const Text('GitHub Releases'))]))) : SingleChildScrollView(
               padding: const EdgeInsets.all(kDefaultPadding),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.center,
@@ -61,7 +62,7 @@ class LatestUpdateScreen extends StatelessWidget {
                   Text(
                     isUpdateAvailable
                         ? 'A new version of AquaChat is ready to install.'
-                        : 'Your app is fully up to date and secure.',
+                        : 'No newer Android release is available.',
                     style: const TextStyle(
                       color: kTextSecondaryColor,
                       fontSize: 13,
@@ -132,7 +133,7 @@ class LatestUpdateScreen extends StatelessWidget {
                           const SizedBox(height: 12),
                           if (versionService.releaseNotes.isEmpty)
                             const Text(
-                              '• Bug fixes and stability improvements.',
+                              'See GitHub Releases for details.',
                               style: TextStyle(fontSize: 13),
                             )
                           else
@@ -168,7 +169,7 @@ class LatestUpdateScreen extends StatelessWidget {
                     CustomButton(
                       text: 'Update Now',
                       icon: Icons.download_rounded,
-                      onPressed: () => versionService.launchUpdateUrl(),
+                      onPressed: () async { final opened = await versionService.launchUpdateUrl(); if (!opened && context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No browser could open GitHub Releases.'))); },
                     )
                   else
                     OutlinedButton.icon(

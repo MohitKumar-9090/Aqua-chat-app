@@ -26,7 +26,7 @@ class MainActivity : FlutterActivity() {
             if (intent?.action == CallForegroundService.ACTION_FLUTTER_CALL_EVENT) {
                 val actionType = intent.getStringExtra(CallForegroundService.EXTRA_ACTION_TYPE)
                 actionType?.let {
-                    android.util.Log.d("AquaChat", "callEventReceiver received action: $it")
+
                     println("DEBUG: [Kotlin] callEventReceiver received action: $it")
                     methodChannel?.invokeMethod("onNotificationAction", mapOf("action" to it))
                 }
@@ -37,11 +37,11 @@ class MainActivity : FlutterActivity() {
     override fun provideFlutterEngine(context: Context): FlutterEngine? {
         val cached = FlutterEngineCache.getInstance().get("aquachat_engine")
         if (cached != null) {
-            android.util.Log.d("AquaChat", "provideFlutterEngine - returning cached engine")
+
             println("DEBUG: [Kotlin] provideFlutterEngine - returning cached engine")
             return cached
         }
-        android.util.Log.d("AquaChat", "provideFlutterEngine - creating new pre-warmed cached engine")
+
         println("DEBUG: [Kotlin] provideFlutterEngine - creating new pre-warmed cached engine")
         val engine = FlutterEngine(context.applicationContext)
         engine.dartExecutor.executeDartEntrypoint(
@@ -52,7 +52,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun shouldDestroyEngineWithHost(): Boolean {
-        android.util.Log.d("AquaChat", "shouldDestroyEngineWithHost() called - returning false")
+
         println("DEBUG: [Kotlin] shouldDestroyEngineWithHost() called - returning false")
         return false
     }
@@ -118,7 +118,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
-        android.util.Log.d("AquaChat", "MainActivity onCreate")
+
         println("DEBUG: [Kotlin] MainActivity onCreate")
         
         // Register receiver for events from service
@@ -132,13 +132,13 @@ class MainActivity : FlutterActivity() {
 
     override fun onPause() {
         super.onPause()
-        android.util.Log.d("AquaChat", "MainActivity onPause")
+
         println("DEBUG: [Kotlin] MainActivity onPause")
     }
 
     override fun onResume() {
         super.onResume()
-        android.util.Log.d("AquaChat", "MainActivity onResume")
+
         println("DEBUG: [Kotlin] MainActivity onResume")
         if (isCallActive && isVideoCall) {
             updatePiPParams()
@@ -147,7 +147,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        android.util.Log.d("AquaChat", "MainActivity onDestroy")
+
         println("DEBUG: [Kotlin] MainActivity onDestroy")
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
@@ -233,7 +233,7 @@ class MainActivity : FlutterActivity() {
 
                 val params = paramsBuilder.build()
                 setPictureInPictureParams(params)
-                android.util.Log.d("AquaChat", "Pre-registered PictureInPictureParams on Activity")
+
                 println("DEBUG: [Kotlin] Pre-registered PictureInPictureParams on Activity")
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -242,7 +242,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onBackPressed() {
-        android.util.Log.d("AquaChat", "Back button pressed - isCallActive: $isCallActive, isVideoCall: $isVideoCall")
+
         println("DEBUG: [Kotlin] Back button pressed - isCallActive: $isCallActive, isVideoCall: $isVideoCall")
         if (isCallActive) {
             if (isVideoCall) {
@@ -258,11 +258,11 @@ class MainActivity : FlutterActivity() {
     // Automatically enter PiP when user presses Home during video call
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        android.util.Log.d("AquaChat", "Home button pressed (onUserLeaveHint)")
+
         println("DEBUG: [Kotlin] Home button pressed (onUserLeaveHint)")
         if (isCallActive && isVideoCall) {
             val entered = enterPiPMode()
-            android.util.Log.d("AquaChat", "onUserLeaveHint PiP enter requested, success: $entered")
+
             println("DEBUG: [Kotlin] onUserLeaveHint PiP enter requested, success: $entered")
         }
     }
@@ -271,10 +271,10 @@ class MainActivity : FlutterActivity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (isInPictureInPictureMode) {
-            android.util.Log.d("AquaChat", "PiP entered")
+
             println("DEBUG: [Kotlin] PiP entered")
         } else {
-            android.util.Log.d("AquaChat", "PiP exited")
+
             println("DEBUG: [Kotlin] PiP exited")
         }
         methodChannel?.invokeMethod("onPiPModeChanged", mapOf("inPiP" to isInPictureInPictureMode))

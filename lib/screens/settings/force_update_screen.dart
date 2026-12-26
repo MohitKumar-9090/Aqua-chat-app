@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../services/version_service.dart';
 import '../../utils/constants.dart';
-import '../../utils/theme.dart';
 import '../../widgets/custom_button.dart';
 
 class ForceUpdateScreen extends StatelessWidget {
@@ -182,7 +181,7 @@ class ForceUpdateScreen extends StatelessWidget {
                   CustomButton(
                     text: 'Update Now',
                     icon: Icons.download_rounded,
-                    onPressed: () => versionService.launchUpdateUrl(),
+                    onPressed: () async { final opened = await versionService.launchUpdateUrl(); if (!opened && context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No browser could open GitHub Releases.'))); },
                   ),
                   const SizedBox(height: 10),
                   Text(

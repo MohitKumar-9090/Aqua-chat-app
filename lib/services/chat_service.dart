@@ -4,29 +4,61 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import '../utils/logger.dart';
 import '../models/chat_model.dart';
 import '../models/message_model.dart';
-import 'connection_service.dart';
 
 class ChatService {
+  /// Generates a strictly canonical and deterministic direct chat ID for any two users.
+  /// Regardless of which user is initiator, [directChatId] ALWAYS produces the exact same ID.
+  static String directChatId(String uidA, String uidB) {
+    final a = uidA.trim();
+    final b = uidB.trim();
+    if (a.compareTo(b) < 0) {
+      return 'direct_${a}_$b';
+    } else {
+      return 'direct_${b}_$a';
+    }
+  }
+
+  /// Resolves any chat ID to its canonical format.
+  /// If it starts with 'direct_', sorts the participant UIDs to guarantee consistency.
+  static String resolveChatId(String chatId) {
+    final trimmed = chatId.trim();
+    if (trimmed.startsWith('direct_')) {
+      final parts = trimmed.substring(7).split('_');
+      if (parts.length == 2 && parts[0].isNotEmpty && parts[1].isNotEmpty) {
+        return directChatId(parts[0], parts[1]);
+      }
+    }
+    return trimmed;
+  }
+
   final FirebaseFirestore _db = FirebaseFirestore.instance;
   final Map<String, Stream<List<ChatModel>>> _chatsStreamCache = {};
   final Map<String, Stream<List<MessageModel>>> _messagesStreamCache = {};
+  static final Set<String> _knownExistingChats = <String>{};
 
-  // Track active controllers and subscriptions for cleanup
-  final Map<String, StreamController<List<MessageModel>>> _messagesControllerCache = {};
-  final Map<String, StreamSubscription?> _messagesSubscriptionCache = {};
+  /// Register a chat ID as known to exist to bypass redundant network reads
+  static void registerExistingChat(String chatId) {
+    if (chatId.isNotEmpty) {
+      _knownExistingChats.add(chatId);
+    }
+  }
 
   // Stream of chats for current user
   Stream<List<ChatModel>> getChats(String uid) {
     final platform = kIsWeb ? 'WEB' : 'NATIVE';
     if (_chatsStreamCache.containsKey(uid)) {
-      print("[STARTUP_TRACE_9] [$platform] getChats() CACHE HIT | uid=$uid");
+      AppLogger.debug(
+        "[STARTUP_TRACE_9] [$platform] getChats() CACHE HIT | uid=$uid",
+      );
       AppLogger.debug(
         "[ChatService] getChats() returning cached stream for UID: $uid",
       );
       return _chatsStreamCache[uid]!;
     }
 
-    print("[STARTUP_TRACE_9] [$platform] getChats() CACHE MISS | uid=$uid | creating auto-disposing StreamController");
+    AppLogger.debug(
+      "[STARTUP_TRACE_9] [$platform] getChats() CACHE MISS | uid=$uid | creating auto-disposing StreamController",
+    );
     AppLogger.debug(
       "[ChatService] getChats() requested at path: /chats for UID: $uid",
     );
@@ -38,12 +70,16 @@ class ChatService {
     controller.onListen = () {
       if (cancelTimer != null && cancelTimer!.isActive) {
         cancelTimer!.cancel();
-        print("[STARTUP_TRACE_9] [$platform] getChats() cancel timer aborted | uid=$uid");
+        AppLogger.debug(
+          "[STARTUP_TRACE_9] [$platform] getChats() cancel timer aborted | uid=$uid",
+        );
         return;
       }
 
-      print("[STARTUP_TRACE_9] [$platform] getChats() StreamController listening on Firestore snapshots | uid=$uid");
-      debugPrint("[PERF_PROFILE] START: Chat list query");
+      AppLogger.debug(
+        "[STARTUP_TRACE_9] [$platform] getChats() StreamController listening on Firestore snapshots | uid=$uid",
+      );
+      AppLogger.debug("[PERF_PROFILE] START: Chat list query");
       final sw = Stopwatch()..start();
       bool isFirstEvent = true;
 
@@ -52,16 +88,22 @@ class ChatService {
           .where('participantIds', arrayContains: uid)
           .snapshots()
           .map((snapshot) {
-            print("[STARTUP_TRACE_9] [$platform] getChats() Firestore snapshots mapped | uid=$uid | docsCount=${snapshot.docs.length}");
+            AppLogger.debug(
+              "[STARTUP_TRACE_9] [$platform] getChats() Firestore snapshots mapped | uid=$uid | docsCount=${snapshot.docs.length}",
+            );
             if (isFirstEvent) {
               sw.stop();
-              debugPrint("[PERF_PROFILE] END: Chat list query");
-              debugPrint("[PERF_PROFILE] Duration: ${sw.elapsedMilliseconds} ms");
+              AppLogger.debug("[PERF_PROFILE] END: Chat list query");
+              AppLogger.debug(
+                "[PERF_PROFILE] Duration: ${sw.elapsedMilliseconds} ms",
+              );
               isFirstEvent = false;
             }
 
             final chats = <ChatModel>[];
             for (final doc in snapshot.docs) {
+              if (doc.data()['hiddenFor']?[uid] != null) continue;
+              _knownExistingChats.add(doc.id);
               try {
                 final chat = ChatModel.fromMap(doc.data(), doc.id);
                 if (chat.isValid()) {
@@ -83,16 +125,22 @@ class ChatService {
           .listen(
             (chats) => controller.add(chats),
             onError: (error) {
-              print("[STARTUP_TRACE_9] [$platform] getChats() Firestore error | uid=$uid | error=$error");
+              AppLogger.debug(
+                "[STARTUP_TRACE_9] [$platform] getChats() Firestore error | uid=$uid | error=$error",
+              );
               controller.addError(error);
             },
           );
     };
 
     controller.onCancel = () {
-      print("[STARTUP_TRACE_9] [$platform] getChats() all listeners unsubscribed | starting 10s cancel timer | uid=$uid");
+      AppLogger.debug(
+        "[STARTUP_TRACE_9] [$platform] getChats() all listeners unsubscribed | starting 10s cancel timer | uid=$uid",
+      );
       cancelTimer = Timer(const Duration(seconds: 10), () {
-        print("[STARTUP_TRACE_9] [$platform] getChats() cancel timer fired | disposing subscription and evicting cache | uid=$uid");
+        AppLogger.debug(
+          "[STARTUP_TRACE_9] [$platform] getChats() cancel timer fired | disposing subscription and evicting cache | uid=$uid",
+        );
         sub?.cancel();
         _chatsStreamCache.remove(uid);
         controller.close();
@@ -105,89 +153,58 @@ class ChatService {
   }
 
   Stream<List<MessageModel>> getMessages(String chatId) {
+    final resolvedChatId = resolveChatId(chatId);
+    _knownExistingChats.add(resolvedChatId);
     final platform = kIsWeb ? 'WEB' : 'NATIVE';
-    if (_messagesStreamCache.containsKey(chatId)) {
-      print("[STARTUP_TRACE_15] [$platform] getMessages() CACHE HIT | chatId=$chatId");
+    if (_messagesStreamCache.containsKey(resolvedChatId)) {
+      AppLogger.debug(
+        "[STARTUP_TRACE_15] [$platform] getMessages() CACHE HIT | chatId=$chatId",
+      );
       AppLogger.debug(
         "[ChatService] Returning cached messages stream for chat: $chatId",
       );
-      return _messagesStreamCache[chatId]!;
+      return _messagesStreamCache[resolvedChatId]!;
     }
 
-    print("[STARTUP_TRACE_15] [$platform] getMessages() CACHE MISS | chatId=$chatId | creating auto-disposing StreamController");
+    AppLogger.debug(
+      "[STARTUP_TRACE_15] [$platform] getMessages() CACHE MISS | chatId=$chatId | creating broadcast stream",
+    );
     AppLogger.debug(
       "[ChatService] getMessages() requested at path: /chats/$chatId/messages",
     );
 
-    final controller = StreamController<List<MessageModel>>.broadcast();
-    _messagesControllerCache[chatId] = controller;
-    
-    StreamSubscription? sub;
-    Timer? cancelTimer;
+    final stream = _db
+        .collection('chats')
+        .doc(resolvedChatId)
+        .collection('messages')
+        .orderBy('createdAt', descending: true)
+        .limit(50)
+        .snapshots()
+        .map((snapshot) {
+          return snapshot.docs
+              .map((doc) => MessageModel.fromMap(doc.data(), doc.id))
+              .toList();
+        });
 
-    controller.onListen = () {
-      if (cancelTimer != null && cancelTimer!.isActive) {
-        cancelTimer!.cancel();
-        return;
-      }
-
-      sub = _db
-          .collection('chats')
-          .doc(chatId)
-          .collection('messages')
-          .orderBy('createdAt', descending: true)
-          .limit(50)
-          .snapshots(includeMetadataChanges: true)
-          .map((snapshot) {
-            return snapshot.docs
-                .map(
-                  (doc) => MessageModel.fromMap(
-                    doc.data(),
-                    doc.id,
-                    sentOverride: !doc.metadata.hasPendingWrites,
-                  ),
-                )
-                .toList();
-          })
-          .listen(
-            (messages) => controller.add(messages),
-            onError: (error) => controller.addError(error),
-          );
-      _messagesSubscriptionCache[chatId] = sub;
-    };
-
-    controller.onCancel = () {
-      cancelTimer = Timer(const Duration(seconds: 10), () {
-        sub?.cancel();
-        _messagesSubscriptionCache.remove(chatId);
-        _messagesControllerCache.remove(chatId);
-        _messagesStreamCache.remove(chatId);
-        controller.close();
-      });
-    };
-
-    final stream = controller.stream;
-    _messagesStreamCache[chatId] = stream;
+    _messagesStreamCache[resolvedChatId] = stream;
     return stream;
   }
 
   void evictChatCache(String chatId) {
-    AppLogger.debug("[ChatService] Evicting chat cache for: $chatId");
-    _messagesSubscriptionCache[chatId]?.cancel();
-    _messagesSubscriptionCache.remove(chatId);
-    _messagesControllerCache[chatId]?.close();
-    _messagesControllerCache.remove(chatId);
-    _messagesStreamCache.remove(chatId);
+    final resolvedChatId = resolveChatId(chatId);
+    AppLogger.debug("[ChatService] Evicting chat cache for: $resolvedChatId");
+    _messagesStreamCache.remove(resolvedChatId);
   }
 
   Future<List<MessageModel>> getAllMessages(String chatId) async {
+    final resolvedChatId = resolveChatId(chatId);
     AppLogger.debug(
       "[ChatService] getAllMessages() requested at /chats/$chatId/messages",
     );
     try {
       final snapshot = await _db
           .collection('chats')
-          .doc(chatId)
+          .doc(resolvedChatId)
           .collection('messages')
           .orderBy('createdAt', descending: true)
           .get();
@@ -206,13 +223,14 @@ class ChatService {
     String messageId,
     String uid,
   ) async {
+    final resolvedChatId = resolveChatId(chatId);
     AppLogger.debug(
       "[ChatService] markMessageAsDelivered() requested for message: $messageId in chat: $chatId, user: $uid",
     );
     try {
       final messageRef = _db
           .collection('chats')
-          .doc(chatId)
+          .doc(resolvedChatId)
           .collection('messages')
           .doc(messageId);
 
@@ -239,46 +257,32 @@ class ChatService {
   }
 
   Future<void> sendMessage(String chatId, MessageModel message) async {
+    final resolvedChatId = resolveChatId(chatId);
     AppLogger.debug(
-      "[ChatService] sendMessage() requested for chat: $chatId, type: ${message.type}",
+      "[ChatService] sendMessage() requested for chat: $resolvedChatId, type: ${message.type}",
     );
 
-    // Dynamic Room ID Generation:
-    String resolvedChatId = chatId;
-    if (chatId.startsWith('direct_')) {
-      final parts = chatId.substring(7).split('_');
-      if (parts.length == 2) {
-        final sortedIds = [parts[0], parts[1]]..sort();
-        resolvedChatId = 'direct_${sortedIds[0]}_${sortedIds[1]}';
-      }
-    }
-
-    // Connection Check: Ensure connection is active before writing message
-    if (resolvedChatId.startsWith('direct_')) {
-      final parts = resolvedChatId.substring(7).split('_');
-      if (parts.length == 2) {
-        final isConnected = await ConnectionService(firestore: _db).isConnected(parts[0], parts[1]);
-        if (!isConnected) {
-          throw Exception('Cannot send message: Connection is not active.');
-        }
-      }
-    }
+    final writeInitiatedAt = DateTime.now();
+    AppLogger.debug(
+      "[MESSAGE_PERF] Step 2: Database write initiated at $writeInitiatedAt for $resolvedChatId",
+    );
 
     try {
-      final docRef = _db
-          .collection('chats')
-          .doc(resolvedChatId)
-          .collection('messages')
-          .doc();
+      final chatRef = _db.collection('chats').doc(resolvedChatId);
+
+      // Deterministic message ID prevents duplicate messages on retry or network reconnection
+      final messageDocId = (message.clientCreatedAt != null)
+          ? 'msg_${message.senderId}_${message.clientCreatedAt}'
+          : null;
+      final docRef = messageDocId != null
+          ? chatRef.collection('messages').doc(messageDocId)
+          : chatRef.collection('messages').doc();
 
       final messageData = message.toMap();
       messageData['createdAt'] = FieldValue.serverTimestamp();
       messageData['sentAt'] = FieldValue.serverTimestamp();
       messageData['sent'] = true;
       messageData['status'] = 'sent';
-
-      final batch = _db.batch();
-      batch.set(docRef, messageData);
 
       final lastMessageMap = {
         '_id': docRef.id,
@@ -288,54 +292,92 @@ class ChatService {
         'type': message.type,
         'body': messagePreview(message),
         'createdAt': FieldValue.serverTimestamp(),
-        'clientCreatedAt': message.clientCreatedAt ?? DateTime.now().millisecondsSinceEpoch,
+        'clientCreatedAt':
+            message.clientCreatedAt ?? DateTime.now().millisecondsSinceEpoch,
       };
 
-      final chatRef = _db.collection('chats').doc(resolvedChatId);
-      batch.set(chatRef, {
+      final Map<String, dynamic> chatUpdateData = {
+        'updatedAt': FieldValue.serverTimestamp(),
+        'hiddenFor': FieldValue.delete(),
         'lastMessage': lastMessageMap,
         'lastMessageAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
+      };
 
-      // Optimistic Writes: Parse unread updates without network read for direct chats
-      final Map<String, dynamic> unreadUpdates = {};
       if (resolvedChatId.startsWith('direct_')) {
         final parts = resolvedChatId.substring(7).split('_');
+        if (parts.length != 2 || !parts.contains(message.senderId)) {
+          throw ArgumentError(
+            "Security violation: Sender ${message.senderId} is not a valid participant of direct chat $resolvedChatId",
+          );
+        }
+        final receiverId =
+            message.receiverId ??
+            (parts[0] == message.senderId ? parts[1] : parts[0]);
+        messageData['chatId'] = resolvedChatId;
+        messageData['receiverId'] = receiverId;
+        messageData['participantIds'] = parts;
+        lastMessageMap['chat'] = resolvedChatId;
+        lastMessageMap['receiverId'] = receiverId;
+
+        chatUpdateData['participantIds'] = parts;
+        chatUpdateData['participants'] = parts;
+        chatUpdateData['type'] = 'direct';
+
+        final Map<String, dynamic> unreadMap = {};
         for (final uid in parts) {
           if (uid != message.senderId) {
-            unreadUpdates['unreadCounts.$uid'] = FieldValue.increment(1);
+            unreadMap[uid] = FieldValue.increment(1);
           }
+        }
+        if (unreadMap.isNotEmpty) {
+          chatUpdateData['unreadCounts'] = unreadMap;
+        }
+
+        // Fast path: if chat document is known to exist, bypass redundant network GET
+        if (!_knownExistingChats.contains(resolvedChatId)) {
+          await chatRef.set({
+            'type': 'direct',
+            'participantIds': parts,
+            'participants': parts,
+          }, SetOptions(merge: true));
+          _knownExistingChats.add(resolvedChatId);
         }
       } else {
-        // Fallback for group chats: try to read from cache/server
-        try {
-          final chatDoc = await chatRef.get(const GetOptions(source: Source.serverAndCache));
-          if (chatDoc.exists) {
-            final data = chatDoc.data() ?? {};
-            final participantIds = List<String>.from(data['participantIds'] ?? []);
-            for (final uid in participantIds) {
-              if (uid != message.senderId) {
-                unreadUpdates['unreadCounts.$uid'] = FieldValue.increment(1);
-              }
-            }
-          }
-        } catch (e) {
-          AppLogger.error("[ChatService] Failed to read group participants for unread count: $e");
-        }
+        // Group membership can change after the first send.
+        final group = await chatRef.get();
+        final ids = List<String>.from(group.data()?['participantIds'] ?? []);
+        if (!ids.contains(message.senderId))
+          throw StateError('You are no longer a group member.');
+        chatUpdateData['unreadCounts'] = {
+          for (final id in ids)
+            if (id != message.senderId) id: FieldValue.increment(1),
+        };
       }
 
-      if (unreadUpdates.isNotEmpty) {
-        batch.update(chatRef, unreadUpdates);
-      }
+      final batch = _db.batch();
+      batch.set(docRef, messageData);
+      batch.set(chatRef, chatUpdateData, SetOptions(merge: true));
 
-      try {
-        await batch.commit();
-        AppLogger.debug("[ChatService] sendMessage() SUCCESS for message: ${docRef.id}");
-      } on FirebaseException catch (e) {
-        AppLogger.error("[ChatService] sendMessage() FirebaseException Code: ${e.code}");
-        AppLogger.error("[ChatService] sendMessage() FirebaseException Message: ${e.message}");
-        rethrow;
-      }
+      await batch.commit();
+      _knownExistingChats.add(resolvedChatId);
+      final writeAckAt = DateTime.now();
+      final senderWriteLatency = writeAckAt
+          .difference(writeInitiatedAt)
+          .inMilliseconds;
+      AppLogger.debug(
+        "[MESSAGE_PERF] Step 3: Database write acknowledgement received at $writeAckAt | Sender write latency: ${senderWriteLatency} ms | docId: ${docRef.id}",
+      );
+      AppLogger.debug(
+        "[ChatService] sendMessage() SUCCESS for message: ${docRef.id}",
+      );
+    } on FirebaseException catch (e) {
+      AppLogger.error(
+        "[ChatService] sendMessage() FirebaseException Code: ${e.code}",
+      );
+      AppLogger.error(
+        "[ChatService] sendMessage() FirebaseException Message: ${e.message}",
+      );
+      rethrow;
     } catch (e) {
       AppLogger.error("[ChatService] sendMessage() ERROR: $e");
       rethrow;
@@ -359,167 +401,146 @@ class ChatService {
     }
   }
 
-  // Mark all newly received messages as delivered on this device.
-  Future<void> markMessagesAsDelivered(String chatId, String uid) async {
+  // Unified, high-performance read & delivery marking.
+  // When messages are already present in memory, updates them directly without extra queries.
+  Future<void> markMessagesAsRead(
+    String chatId,
+    String uid, {
+    List<MessageModel>? unreadMessages,
+  }) async {
+    final resolvedChatId = resolveChatId(chatId);
     AppLogger.debug(
-      "[ChatService] markMessagesAsDelivered() requested for chat: $chatId, user: $uid",
+      "[ChatService] markMessagesAsRead() requested for chat: $resolvedChatId, user: $uid",
     );
     try {
-      final messages = await _db
-          .collection('chats')
-          .doc(chatId)
-          .collection('messages')
-          .orderBy('createdAt', descending: true)
-          .limit(100)
-          .get();
-
       final batch = _db.batch();
       int updateCount = 0;
 
-      for (final doc in messages.docs) {
-        final data = doc.data();
-        if (data['senderId'] == uid || data['type'] == 'deleted') continue;
-        final deliveredTo = List<String>.from(data['deliveredTo'] ?? []);
-        if (!deliveredTo.contains(uid)) {
-          batch.update(doc.reference, {
-            'status': data['status'] == 'seen' ? 'seen' : 'delivered',
-            'delivered': true,
-            'deliveredTo': FieldValue.arrayUnion([uid]),
-            'deliveredAt': FieldValue.serverTimestamp(),
-          });
-          updateCount++;
+      if (unreadMessages != null && unreadMessages.isNotEmpty) {
+        for (final msg in unreadMessages) {
+          if (msg.senderId == uid || msg.isDeleted) continue;
+          if (!msg.seenBy.contains(uid) || !msg.deliveredTo.contains(uid)) {
+            final docRef = _db
+                .collection('chats')
+                .doc(resolvedChatId)
+                .collection('messages')
+                .doc(msg.id);
+            batch.update(docRef, {
+              'status': 'seen',
+              'delivered': true,
+              'seen': true,
+              'deliveredTo': FieldValue.arrayUnion([uid]),
+              'seenBy': FieldValue.arrayUnion([uid]),
+              'readBy': FieldValue.arrayUnion([uid]),
+              'deliveredAt': FieldValue.serverTimestamp(),
+              'seenAt': FieldValue.serverTimestamp(),
+            });
+            updateCount++;
+          }
+        }
+      } else {
+        final messages = await _db
+            .collection('chats')
+            .doc(resolvedChatId)
+            .collection('messages')
+            .orderBy('createdAt', descending: true)
+            .limit(30)
+            .get(const GetOptions(source: Source.serverAndCache));
+
+        for (final doc in messages.docs) {
+          final data = doc.data();
+          if (data['senderId'] == uid || data['type'] == 'deleted') continue;
+          final List deliveredTo = data['deliveredTo'] ?? [];
+          final List seenBy = data['seenBy'] ?? [];
+          if (!deliveredTo.contains(uid) || !seenBy.contains(uid)) {
+            batch.update(doc.reference, {
+              'status': 'seen',
+              'delivered': true,
+              'seen': true,
+              'deliveredTo': FieldValue.arrayUnion([uid]),
+              'seenBy': FieldValue.arrayUnion([uid]),
+              'readBy': FieldValue.arrayUnion([uid]),
+              'deliveredAt': FieldValue.serverTimestamp(),
+              'seenAt': FieldValue.serverTimestamp(),
+            });
+            updateCount++;
+          }
         }
       }
 
-      if (updateCount > 0) {
-        await batch.commit();
-      }
-      AppLogger.debug(
-        "[ChatService] markMessagesAsDelivered() SUCCESS: Updated $updateCount messages",
-      );
-    } catch (e) {
-      AppLogger.error("[ChatService] markMessagesAsDelivered() ERROR: $e");
-    }
-  }
-
-  // Mark all messages as seen in a chat
-  Future<void> markMessagesAsSeen(String chatId, String uid) async {
-    AppLogger.debug(
-      "[ChatService] markMessagesAsSeen() requested for chat: $chatId, user: $uid",
-    );
-    try {
-      final readCutoff = Timestamp.now();
-      final messages = await _db
-          .collection('chats')
-          .doc(chatId)
-          .collection('messages')
-          .where('createdAt', isLessThanOrEqualTo: readCutoff)
-          .orderBy('createdAt', descending: true)
-          .limit(300)
-          .get();
-
-      AppLogger.debug(
-        "[ChatService] Found ${messages.docs.length} potential messages to mark read",
-      );
-
-      final batch = _db.batch();
-      int updateCount = 0;
-
-      for (var doc in messages.docs) {
-        final data = doc.data();
-        if (data['senderId'] == uid || data['type'] == 'deleted') continue;
-        final List deliveredTo = data['deliveredTo'] ?? [];
-        final List seenBy = data['seenBy'] ?? [];
-        final List readBy = data['readBy'] ?? [];
-
-        bool needsDeliveredUpdate = !deliveredTo.contains(uid);
-        bool needsSeenUpdate = !seenBy.contains(uid);
-        bool needsReadUpdate = !readBy.contains(uid);
-
-        if (needsDeliveredUpdate || needsSeenUpdate || needsReadUpdate) {
-          Map<String, dynamic> updates = {};
-          if (needsDeliveredUpdate) {
-            updates['delivered'] = true;
-            updates['deliveredTo'] = FieldValue.arrayUnion([uid]);
-            updates['deliveredAt'] = FieldValue.serverTimestamp();
-          }
-          if (needsSeenUpdate) {
-            updates['status'] = 'seen';
-            updates['seen'] = true;
-            updates['seenBy'] = FieldValue.arrayUnion([uid]);
-            updates['seenAt'] = FieldValue.serverTimestamp();
-          }
-          if (needsReadUpdate) updates['readBy'] = FieldValue.arrayUnion([uid]);
-
-          batch.update(doc.reference, updates);
-          updateCount++;
-        }
-      }
-
-      batch.update(_db.collection('chats').doc(chatId), {
+      batch.update(_db.collection('chats').doc(resolvedChatId), {
         'readState.$uid': {'lastReadAt': FieldValue.serverTimestamp()},
         'lastReadAt.$uid': FieldValue.serverTimestamp(),
         'unreadCounts.$uid': 0,
-        'unreadCounts.$uid ': 0,
-        'unreadCounts. $uid': 0,
       });
 
-      if (updateCount > 0) {
-        await batch.commit();
-        AppLogger.debug(
-          "[ChatService] markMessagesAsSeen() SUCCESS: Updated $updateCount messages",
-        );
-      } else {
-        await batch.commit();
-        AppLogger.debug("[ChatService] No messages needed updating");
-      }
+      await batch.commit();
+      AppLogger.debug(
+        "[ChatService] markMessagesAsRead() SUCCESS: Updated $updateCount messages in $resolvedChatId",
+      );
     } catch (e) {
-      AppLogger.error("[ChatService] markMessagesAsSeen() ERROR: $e");
+      AppLogger.error("[ChatService] markMessagesAsRead() ERROR: $e");
     }
   }
 
+  // Backward compatibility delegates
+  Future<void> markMessagesAsDelivered(String chatId, String uid) async {
+    await markMessagesAsRead(chatId, uid);
+  }
+
+  Future<void> markMessagesAsSeen(String chatId, String uid) async {
+    await markMessagesAsRead(chatId, uid);
+  }
+
   Stream<int> getUnreadCount(String chatId, String uid) {
-    return _db.collection('chats').doc(chatId).snapshots().asyncExpand((
-      chatDoc,
-    ) {
-      final data = chatDoc.data() ?? {};
-      final readState = data['readState'];
-      final legacyLastReadAt = data['lastReadAt'];
-      Timestamp? lastReadAt;
+    final resolvedChatId = resolveChatId(chatId);
+    return _db
+        .collection('chats')
+        .doc(resolvedChatId)
+        .snapshots()
+        .asyncExpand((chatDoc) {
+          final data = chatDoc.data() ?? {};
+          final readState = data['readState'];
+          final legacyLastReadAt = data['lastReadAt'];
+          Timestamp? lastReadAt;
 
-      if (readState is Map &&
-          readState[uid] is Map &&
-          (readState[uid] as Map)['lastReadAt'] is Timestamp) {
-        lastReadAt = (readState[uid] as Map)['lastReadAt'] as Timestamp;
-      } else if (legacyLastReadAt is Map && legacyLastReadAt[uid] is Timestamp) {
-        lastReadAt = legacyLastReadAt[uid] as Timestamp;
-      }
+          if (readState is Map &&
+              readState[uid] is Map &&
+              (readState[uid] as Map)['lastReadAt'] is Timestamp) {
+            lastReadAt = (readState[uid] as Map)['lastReadAt'] as Timestamp;
+          } else if (legacyLastReadAt is Map &&
+              legacyLastReadAt[uid] is Timestamp) {
+            lastReadAt = legacyLastReadAt[uid] as Timestamp;
+          }
 
-      Query<Map<String, dynamic>> query = _db
-          .collection('chats')
-          .doc(chatId)
-          .collection('messages')
-          .orderBy('createdAt', descending: true)
-          .limit(200);
+          Query<Map<String, dynamic>> query = _db
+              .collection('chats')
+              .doc(resolvedChatId)
+              .collection('messages')
+              .orderBy('createdAt', descending: true)
+              .limit(200);
 
-      if (lastReadAt != null) {
-        query = query.where('createdAt', isGreaterThan: lastReadAt);
-      }
+          if (lastReadAt != null) {
+            query = query.where('createdAt', isGreaterThan: lastReadAt);
+          }
 
-      return query.snapshots().map((snapshot) {
-        return snapshot.docs.where((doc) {
-          final data = doc.data();
-          return data['senderId'] != uid &&
-              data['type'] != 'deleted' &&
-              !(List<String>.from(data['deletedFor'] ?? const [])).contains(uid);
-        }).length;
-      });
-    }).handleError((error) {
-      AppLogger.error(
-        "[ChatService] getUnreadCount() ERROR for chat=$chatId uid=$uid: $error",
-      );
-      return 0;
-    });
+          return query.snapshots().map((snapshot) {
+            return snapshot.docs.where((doc) {
+              final data = doc.data();
+              return data['senderId'] != uid &&
+                  data['type'] != 'deleted' &&
+                  !(List<String>.from(
+                    data['deletedFor'] ?? const [],
+                  )).contains(uid);
+            }).length;
+          });
+        })
+        .handleError((error) {
+          AppLogger.error(
+            "[ChatService] getUnreadCount() ERROR for chat=$chatId uid=$uid: $error",
+          );
+          return 0;
+        });
   }
 
   // Create or get direct chat
@@ -531,34 +552,15 @@ class ChatService {
     AppLogger.debug(
       "[ChatService] getOrCreateDirectChat() for UIDs: $uid1, $uid2",
     );
-    List<String> ids = [uid1, uid2]..sort();
-    String chatId = 'direct_${ids[0]}_${ids[1]}';
-
-    // Evict chat cache to perform fresh handshake/re-subscription on reconnect
-    evictChatCache(chatId);
+    String chatId = directChatId(uid1, uid2);
 
     try {
-      DocumentSnapshot chatDoc = await _db
-          .collection('chats')
-          .doc(chatId)
-          .get();
-
-      if (!chatDoc.exists) {
-        AppLogger.debug("[ChatService] creating NEW doc at /chats/$chatId");
-        await _db.collection('chats').doc(chatId).set({
-          'title': name2,
-          'type': 'direct',
-          'participantIds': [uid1, uid2],
-          'participants': [uid1, uid2],
-          'lastMessage': null,
-          'lastMessageAt': FieldValue.serverTimestamp(),
-          'unreadCounts': {uid1: 0, uid2: 0},
-          'readState': {
-            uid1: {'lastReadAt': FieldValue.serverTimestamp()},
-            uid2: {'lastReadAt': FieldValue.serverTimestamp()},
-          },
-        });
-      }
+      await _db.collection('chats').doc(chatId).set({
+        'type': 'direct',
+        'participantIds': [uid1, uid2]..sort(),
+        'participants': [uid1, uid2]..sort(),
+      }, SetOptions(merge: true));
+      _knownExistingChats.add(chatId);
       return chatId;
     } catch (e) {
       AppLogger.error(
@@ -587,6 +589,10 @@ class ChatService {
         "[ChatService] creating NEW group chat at /chats/$chatId",
       );
       await _db.collection('chats').doc(chatId).set({
+        'name': title,
+        'adminIds': [creatorId],
+        'createdBy': creatorId,
+        'avatarUrl': groupIcon,
         'title': title,
         'type': 'group',
         'description': description,
@@ -618,17 +624,48 @@ class ChatService {
     }
   }
 
+  Future<void> editText(
+    String chatId,
+    MessageModel original,
+    String text,
+  ) async {
+    final body = text.trim();
+    if (body.isEmpty || body.length > 4096)
+      throw ArgumentError('Invalid message length');
+    final chat = _db.collection('chats').doc(resolveChatId(chatId));
+    final message = chat.collection('messages').doc(original.id);
+    await _db.runTransaction((tx) async {
+      final current = (await tx.get(message)).data();
+      final preview = (await tx.get(chat)).data()?['lastMessage'];
+      if (current == null ||
+          current['type'] != 'text' ||
+          current['body'] != original.body ||
+          current['isDeleted'] == true ||
+          current['deletedForEveryone'] == true) {
+        throw StateError('Message changed');
+      }
+      tx.update(message, {
+        'body': body,
+        'editedAt': FieldValue.serverTimestamp(),
+      });
+      if (preview is Map && preview['_id'] == original.id) {
+        tx.update(chat, {'lastMessage.body': body});
+      }
+    });
+  }
+
   Future<void> deleteMessageForMe(
     String chatId,
     String messageId,
     String uid,
   ) async {
+    final resolvedChatId = resolveChatId(chatId);
     AppLogger.debug(
       "[ChatService] deleteMessageForMe() message=$messageId uid=$uid chat=$chatId",
     );
     await _db
         .collection('chats')
-        .doc(chatId)
+        .doc(resolvedChatId)
         .collection('messages')
         .doc(messageId)
         .update({
@@ -641,6 +678,7 @@ class ChatService {
     List<String> messageIds,
     String uid,
   ) async {
+    final resolvedChatId = resolveChatId(chatId);
     if (messageIds.isEmpty) return;
     AppLogger.debug(
       "[ChatService] deleteMessagesForMe() count=${messageIds.length} uid=$uid chat=$chatId",
@@ -652,7 +690,7 @@ class ChatService {
       for (final id in chunk) {
         final ref = _db
             .collection('chats')
-            .doc(chatId)
+            .doc(resolvedChatId)
             .collection('messages')
             .doc(id);
         batch.update(ref, {
@@ -664,10 +702,11 @@ class ChatService {
   }
 
   Future<void> clearChatForUser(String chatId, String uid) async {
+    final resolvedChatId = resolveChatId(chatId);
     AppLogger.debug("[ChatService] clearChatForUser() uid=$uid chat=$chatId");
     final snapshot = await _db
         .collection('chats')
-        .doc(chatId)
+        .doc(resolvedChatId)
         .collection('messages')
         .get();
     final ids = snapshot.docs.map((doc) => doc.id).toList();
@@ -687,6 +726,7 @@ class ChatService {
     List<MessageModel> messages,
     String uid,
   ) async {
+    final resolvedChatId = resolveChatId(chatId);
     if (messages.isEmpty) return;
     if (messages.any((message) => message.senderId != uid)) {
       throw Exception(
@@ -703,7 +743,7 @@ class ChatService {
       for (final message in chunk) {
         final ref = _db
             .collection('chats')
-            .doc(chatId)
+            .doc(resolvedChatId)
             .collection('messages')
             .doc(message.id);
         batch.update(ref, {
@@ -711,6 +751,7 @@ class ChatService {
           'body': '',
           'mediaUrl': '',
           'fileName': '',
+          'deletedForEveryone': true,
           'isDeleted': true,
           'deletedBy': uid,
           'deletedAt': FieldValue.serverTimestamp(),
@@ -723,9 +764,10 @@ class ChatService {
   }
 
   Future<void> _refreshLastMessage(String chatId) async {
+    final resolvedChatId = resolveChatId(chatId);
     final snapshot = await _db
         .collection('chats')
-        .doc(chatId)
+        .doc(resolvedChatId)
         .collection('messages')
         .orderBy('createdAt', descending: true)
         .limit(50)
@@ -752,13 +794,14 @@ class ChatService {
 
   // Delete message
   Future<void> deleteMessage(String chatId, String messageId) async {
+    final resolvedChatId = resolveChatId(chatId);
     AppLogger.debug(
       "[ChatService] deleteMessage() for ID: $messageId in chat: $chatId",
     );
     try {
       await _db
           .collection('chats')
-          .doc(chatId)
+          .doc(resolvedChatId)
           .collection('messages')
           .doc(messageId)
           .delete();
@@ -771,6 +814,7 @@ class ChatService {
 
   // Bulk delete messages
   Future<void> deleteMessages(String chatId, List<String> messageIds) async {
+    final resolvedChatId = resolveChatId(chatId);
     AppLogger.debug(
       "[ChatService] deleteMessages() for ${messageIds.length} messages in chat: $chatId",
     );
@@ -779,7 +823,7 @@ class ChatService {
       for (final id in messageIds) {
         final ref = _db
             .collection('chats')
-            .doc(chatId)
+            .doc(resolvedChatId)
             .collection('messages')
             .doc(id);
         batch.delete(ref);
@@ -800,13 +844,14 @@ class ChatService {
     String uid,
     String emoji,
   ) async {
+    final resolvedChatId = resolveChatId(chatId);
     AppLogger.debug(
       "[ChatService] toggleMessageReaction() message=$messageId uid=$uid emoji=$emoji",
     );
     try {
       final docRef = _db
           .collection('chats')
-          .doc(chatId)
+          .doc(resolvedChatId)
           .collection('messages')
           .doc(messageId);
 
@@ -867,10 +912,12 @@ class ChatService {
         if (!snapshot.exists) return;
         final data = snapshot.data() ?? {};
         final participants = List<String>.from(data['participantIds'] ?? []);
-        final admins = List<String>.from(data['admins'] ?? []);
+        final admins = List<String>.from(
+          data['adminIds'] ?? data['admins'] ?? [],
+        );
         participants.remove(uid);
         admins.remove(uid);
-        
+
         if (participants.isEmpty) {
           transaction.delete(chatRef);
         } else {
@@ -882,6 +929,7 @@ class ChatService {
           if (admins.isEmpty && participants.isNotEmpty) {
             updates['admins'] = [participants.first];
           }
+          updates['adminIds'] = updates['admins'];
           transaction.update(chatRef, updates);
         }
       });
@@ -900,15 +948,17 @@ class ChatService {
     required List<String> groupIds,
   }) async {
     final communityId = 'community_${DateTime.now().millisecondsSinceEpoch}';
-    final announcementChatId = 'group_announcement_${DateTime.now().millisecondsSinceEpoch}';
-    
+    final announcementChatId =
+        'group_announcement_${DateTime.now().millisecondsSinceEpoch}';
+
     try {
       AppLogger.debug("[ChatService] creating Community: $name");
-      
+
       // Create announcement group chat
       await _db.collection('chats').doc(announcementChatId).set({
         'title': '📢 $name Announcements',
         'type': 'group',
+        'communityId': communityId,
         'description': 'Announcements for $name community.',
         'groupIcon': iconUrl,
         'participantIds': [creatorId],
@@ -939,7 +989,7 @@ class ChatService {
         'announcementChatId': announcementChatId,
         'createdAt': FieldValue.serverTimestamp(),
       });
-      
+
       return communityId;
     } catch (e) {
       AppLogger.error("[ChatService] createCommunity ERROR: $e");
@@ -950,36 +1000,28 @@ class ChatService {
   // Join a community and auto-join announcements group
   Future<void> joinCommunity(String communityId, String uid) async {
     try {
-      AppLogger.debug("[ChatService] joinCommunity: $communityId for UID: $uid");
+      AppLogger.debug(
+        "[ChatService] joinCommunity: $communityId for UID: $uid",
+      );
       final commRef = _db.collection('communities').doc(communityId);
-      
+
       await _db.runTransaction((transaction) async {
         final snapshot = await transaction.get(commRef);
         if (!snapshot.exists) throw Exception('Community not found.');
-        
+
         final data = snapshot.data() ?? {};
         final memberIds = List<String>.from(data['memberIds'] ?? []);
         final announcementChatId = data['announcementChatId']?.toString() ?? '';
-        
+
         if (memberIds.contains(uid)) return;
         memberIds.add(uid);
-        
+
         transaction.update(commRef, {'memberIds': memberIds});
-        
         if (announcementChatId.isNotEmpty) {
-          final announceRef = _db.collection('chats').doc(announcementChatId);
-          final announceSnap = await transaction.get(announceRef);
-          if (announceSnap.exists) {
-            final participants = List<String>.from(announceSnap.data()?['participantIds'] ?? []);
-            if (!participants.contains(uid)) {
-              participants.add(uid);
-              transaction.update(announceRef, {
-                'participantIds': participants,
-                'participants': participants,
-                'unreadCounts.$uid': 0,
-              });
-            }
-          }
+          transaction.update(_db.collection('chats').doc(announcementChatId), {
+            'participantIds': FieldValue.arrayUnion([uid]),
+            'participants': FieldValue.arrayUnion([uid]),
+          });
         }
       });
     } catch (e) {
@@ -991,23 +1033,25 @@ class ChatService {
   // Leave a community, its announcements, and linked subgroups
   Future<void> leaveCommunity(String communityId, String uid) async {
     try {
-      AppLogger.debug("[ChatService] leaveCommunity: $communityId for UID: $uid");
+      AppLogger.debug(
+        "[ChatService] leaveCommunity: $communityId for UID: $uid",
+      );
       final commRef = _db.collection('communities').doc(communityId);
-      
+
       final snapshot = await commRef.get();
       if (!snapshot.exists) return;
-      
+
       final data = snapshot.data() ?? {};
       final memberIds = List<String>.from(data['memberIds'] ?? []);
       final admins = List<String>.from(data['admins'] ?? []);
       final groupIds = List<String>.from(data['groupIds'] ?? []);
       final announcementChatId = data['announcementChatId']?.toString() ?? '';
-      
+
       memberIds.remove(uid);
       admins.remove(uid);
-      
+
       final batch = _db.batch();
-      
+
       if (memberIds.isEmpty) {
         batch.delete(commRef);
         if (announcementChatId.isNotEmpty) {
@@ -1022,7 +1066,7 @@ class ChatService {
           updates['admins'] = [memberIds.first];
         }
         batch.update(commRef, updates);
-        
+
         if (announcementChatId.isNotEmpty) {
           final announceRef = _db.collection('chats').doc(announcementChatId);
           batch.update(announceRef, {
@@ -1031,7 +1075,7 @@ class ChatService {
             'admins': FieldValue.arrayRemove([uid]),
           });
         }
-        
+
         for (final groupId in groupIds) {
           batch.update(_db.collection('chats').doc(groupId), {
             'participantIds': FieldValue.arrayRemove([uid]),
@@ -1040,7 +1084,7 @@ class ChatService {
           });
         }
       }
-      
+
       await batch.commit();
     } catch (e) {
       AppLogger.error("[ChatService] leaveCommunity ERROR: $e");
@@ -1050,13 +1094,8 @@ class ChatService {
 
   // Get stream of all communities
   Stream<List<Map<String, dynamic>>> getCommunities(String uid) {
-    return _db
-        .collection('communities')
-        .snapshots()
-        .map((snapshot) {
-          return snapshot.docs
-              .map((doc) => doc.data()..['id'] = doc.id)
-              .toList();
-        });
+    return _db.collection('communities').snapshots().map((snapshot) {
+      return snapshot.docs.map((doc) => doc.data()..['id'] = doc.id).toList();
+    });
   }
 }

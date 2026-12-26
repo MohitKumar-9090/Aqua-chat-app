@@ -1,4 +1,6 @@
+import 'package:aquachat_flutter/utils/logger.dart';
 import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart' hide AuthProvider;
 import 'package:provider/provider.dart';
 import '../../utils/constants.dart';
 import '../../widgets/custom_button.dart';
@@ -18,6 +20,13 @@ class _LoginScreenState extends State<LoginScreen> {
   final TextEditingController _passwordController = TextEditingController();
   final TextEditingController _resetEmailController = TextEditingController();
   bool _obscurePassword = true;
+
+  @override
+  void initState() {
+    super.initState();
+    final u = FirebaseAuth.instance.currentUser;
+    AppLogger.debug("[DIAG] [${DateTime.now().toIso8601String()}] LOGIN_SCREEN_OPENED | initState | uid=${u?.uid} | providers=${u?.providerData.map((p) => p.providerId).toList()}");
+  }
 
   @override
   void dispose() {

@@ -49,7 +49,7 @@ class CallForegroundService : Service() {
             when (intent?.action) {
                 ACTION_MUTE_CLICKED -> {
                     isMuted = !isMuted
-                    android.util.Log.d("AquaChat", "Mute clicked on notification - isMuted: $isMuted")
+
                     println("DEBUG: [Kotlin] Mute clicked on notification - isMuted: $isMuted")
                     // Update notification UI
                     updateNotification()
@@ -57,7 +57,7 @@ class CallForegroundService : Service() {
                     sendEventToFlutter("mute")
                 }
                 ACTION_HANGUP_CLICKED -> {
-                    android.util.Log.d("AquaChat", "Hangup clicked on notification")
+
                     println("DEBUG: [Kotlin] Hangup clicked on notification")
                     // Broadcast to Flutter/MainActivity
                     sendEventToFlutter("hangup")
@@ -69,7 +69,7 @@ class CallForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         isServiceRunning = true
-        android.util.Log.d("AquaChat", "Foreground service started (onCreate)")
+
         println("DEBUG: [Kotlin] Foreground service started (onCreate)")
         
         // Register receiver for notification actions
@@ -89,7 +89,7 @@ class CallForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         intent?.let {
             val action = it.action
-            android.util.Log.d("AquaChat", "Foreground service onStartCommand action: $action")
+
             println("DEBUG: [Kotlin] Foreground service onStartCommand action: $action")
             if (action == ACTION_START_CALL) {
                 otherParticipantName = it.getStringExtra("name") ?: "User"
@@ -99,7 +99,7 @@ class CallForegroundService : Service() {
                 callStatus = it.getStringExtra("status") ?: "ringing"
                 activeCallId = it.getStringExtra("callId") ?: activeCallId
                 
-                android.util.Log.d("AquaChat", "startCall params - otherParticipantName: $otherParticipantName, isVideo: $isVideoCall, isIncoming: $isIncomingCall, status: $callStatus")
+
                 println("DEBUG: [Kotlin] startCall params - otherParticipantName: $otherParticipantName, isVideo: $isVideoCall, isIncoming: $isIncomingCall, status: $callStatus")
                 
                 if (callStatus.equals("connected", ignoreCase = true)) {
@@ -110,19 +110,19 @@ class CallForegroundService : Service() {
                 
                 startForeground(NOTIFICATION_ID, buildNotification())
             } else if (action == ACTION_STOP_CALL) {
-                android.util.Log.d("AquaChat", "stopCall action received, stopping service")
+
                 println("DEBUG: [Kotlin] stopCall action received, stopping service")
                 stopDurationTimer()
                 stopSelf()
             } else if (action == ACTION_UPDATE_MUTE) {
                 isMuted = it.getBooleanExtra("isMuted", false)
-                android.util.Log.d("AquaChat", "updateMute action received - isMuted: $isMuted")
+
                 println("DEBUG: [Kotlin] updateMute action received - isMuted: $isMuted")
                 updateNotification()
             } else if (action == ACTION_UPDATE_STATUS) {
                 val status = it.getStringExtra("status") ?: ""
                 callStatus = status
-                android.util.Log.d("AquaChat", "updateStatus action received - status: $status")
+
                 println("DEBUG: [Kotlin] updateStatus action received - status: $status")
                 if (status.equals("connected", ignoreCase = true)) {
                     startDurationTimer()
@@ -139,7 +139,7 @@ class CallForegroundService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        android.util.Log.d("AquaChat", "Foreground service onTaskRemoved() triggered - App swiped away from Recents")
+
         println("DEBUG: [Kotlin] Foreground service onTaskRemoved() triggered - App swiped away from Recents")
         // Keep the call notification/service alive when the task is removed from Recents.
         if (isServiceRunning) {
@@ -150,7 +150,7 @@ class CallForegroundService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         isServiceRunning = false
-        android.util.Log.d("AquaChat", "Foreground service stopped (onDestroy)")
+
         println("DEBUG: [Kotlin] Foreground service stopped (onDestroy)")
         stopDurationTimer()
         try {
@@ -162,7 +162,7 @@ class CallForegroundService : Service() {
 
     private fun startDurationTimer() {
         if (durationTimer == null) {
-            android.util.Log.d("AquaChat", "Starting call duration notification timer")
+
             println("DEBUG: [Kotlin] Starting call duration notification timer")
             elapsedSeconds = 0
             durationTimer = Timer()
@@ -179,7 +179,7 @@ class CallForegroundService : Service() {
 
     private fun stopDurationTimer() {
         if (durationTimer != null) {
-            android.util.Log.d("AquaChat", "Stopping call duration notification timer")
+
             println("DEBUG: [Kotlin] Stopping call duration notification timer")
             durationTimer?.cancel()
             durationTimer = null
