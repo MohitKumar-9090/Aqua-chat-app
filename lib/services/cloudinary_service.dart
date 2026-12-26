@@ -1,18 +1,21 @@
 import 'dart:io';
 import 'package:dio/dio.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 import '../utils/logger.dart';
 
 class CloudinaryService {
   final Dio _dio = Dio();
 
-  // Cloudinary credentials from .env
+  // Public unsigned upload settings
   String get _uploadPreset =>
-      dotenv.get('CLOUDINARY_UPLOAD_PRESET', fallback: 'aquachat_upload');
+      const String.fromEnvironment('CLOUDINARY_UPLOAD_PRESET', defaultValue: 'aquachat_upload');
   String get _cloudName =>
-      dotenv.get('CLOUDINARY_CLOUD_NAME', fallback: 'dz4e9leo4');
+      const String.fromEnvironment('CLOUDINARY_CLOUD_NAME', defaultValue: 'dz4e9leo4');
 
   Future<String?> uploadFile(File file, {String resourceType = 'auto'}) async {
+    final size = await file.length();
+    if (size <= 0 || size > 25 * 1024 * 1024) throw ArgumentError('Select a file up to 25 MiB.');
+    final extension = file.path.split('.').last.toLowerCase();
+    if (!const {'jpg','jpeg','png','gif','webp','heic','mp4','mov','mkv','webm','mp3','aac','m4a','ogg','opus','wav','pdf','doc','docx','xls','xlsx','ppt','pptx','txt','csv'}.contains(extension)) throw ArgumentError('Unsupported file format.');
     String url =
         "https://api.cloudinary.com/v1_1/$_cloudName/$resourceType/upload";
 

@@ -496,11 +496,21 @@ class _PeopleScreenState extends State<PeopleScreen>
                       AppLogger.debug(
                         "[PeopleScreen] Message requested for UID: ${user.uid}",
                       );
+                      final currentUid = Provider.of<AuthProvider>(context, listen: false).firebaseUser?.uid;
+                      final canonicalChatId = currentUid != null
+                          ? ChatService.directChatId(currentUid, user.uid)
+                          : null;
                       Navigator.push(
                         context,
                         MaterialPageRoute(
-                          builder: (_) =>
-                              ChatDetailScreen(otherParticipant: user),
+                          settings: RouteSettings(
+                            name: canonicalChatId != null ? 'chat_detail_$canonicalChatId' : null,
+                          ),
+                          builder: (_) => ChatDetailScreen(
+                            key: ValueKey('chat_${canonicalChatId ?? ''}_${user.uid}'),
+                            chatId: canonicalChatId,
+                            otherParticipant: user,
+                          ),
                         ),
                       );
                     },

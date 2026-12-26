@@ -1,7 +1,7 @@
+import 'package:aquachat_flutter/utils/logger.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:dio/dio.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 
 class AuthService {
   final FirebaseAuth _auth = FirebaseAuth.instance;
@@ -61,18 +61,23 @@ class AuthService {
 
   // Sign out
   Future<void> signOut() async {
+    AppLogger.debug(
+      "[DIAG] [${DateTime.now().toIso8601String()}] SIGN_OUT_CALLED | caller=AuthService.signOut",
+    );
     try {
       await _googleSignIn.signOut();
-      return await _auth.signOut();
-    } catch (e) {
-      rethrow;
+    } finally {
+      await _auth.signOut();
     }
   }
 
   // Reset password
   Future<void> sendPasswordResetEmail(String email) async {
     try {
-      final apiUrl = dotenv.get('API_URL', fallback: 'http://localhost:3000');
+      final apiUrl = const String.fromEnvironment(
+        'API_URL',
+        defaultValue: 'https://aqua-chat-ll38.onrender.com',
+      );
       final response = await _dio.post(
         '$apiUrl/api/auth/send-password-reset',
         data: {'email': email.trim()},

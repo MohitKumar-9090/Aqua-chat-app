@@ -1,0 +1,92 @@
+name: Signed Android candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+  sign:
+    if: github.ref == 'refs/heads/main'
+    needs: checks
+    runs-on: ubuntu-latest
+    environment: signing
+    outputs:
+      tag: ${{ steps.package.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.6'
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - name: Build with existing signing identity and verify certificate
+        id: package
+        shell: bash
+        env:
+          STORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/production.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
+          test -n "$STORE" && test -n "$EXPECTED" || exit 1
+          printf '%s' "$STORE" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+          unset STORE
+          flutter build apk --release --no-pub
+          flutter build appbundle --release --no-pub
+          cp build/app/outputs/flutter-apk/app-release.apk AquaChat.apk
+          cp build/app/outputs/bundle/release/app-release.aab AquaChat.aab
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$tools" verify --print-certs AquaChat.apk > "$RUNNER_TEMP/cert"
+          ! grep -qi 'Android Debug' "$RUNNER_TEMP/cert" || exit 1
+          actual=$(awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}' "$RUNNER_TEMP/cert")
+          test -n "$actual" && test "$actual" = "$EXPECTED" || exit 1
+          jarsigner -verify AquaChat.aab | grep -q 'jar verified'
+          sha256sum AquaChat.apk AquaChat.aab > SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+          version=$(awk '/^version:/ {print $2}' pubspec.yaml | cut -d+ -f1)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          if-no-files-found: error
+          path: |
+            AquaChat.apk
+            AquaChat.aab
+            SHA256SUMS
+  publish:
+    needs: sign
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: write
+    if: vars.ENABLE_REVIEWED_RELEASES == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+      - name: Release only the candidate approved after device testing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.sign.outputs.tag }}
+          APPROVED_APK: ${{ vars.DEVICE_TESTED_APK_SHA256 }}
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS
+          test "$(sha256sum AquaChat.apk | cut -d' ' -f1)" = "$APPROVED_APK"
+          cat RELEASE_NOTES.md SHA256SUMS > notes.txt
+          gh release create "$TAG" AquaChat.apk AquaChat.aab SHA256SUMS --draft --target "$GITHUB_SHA" --title "Aqua Chat $TAG" --generate-notes --notes-file notes.txt
+          gh release edit "$TAG" --draft=false --latest
+          curl -fLsS --retry 5 "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/AquaChat.apk" -o "$RUNNER_TEMP/public.apk"
+          cmp AquaChat.apk "$RUNNER_TEMP/public.apk"

@@ -132,10 +132,12 @@ class _NewGroupDialogState extends State<NewGroupDialog> {
         Navigator.push(
           context,
           MaterialPageRoute(
+            settings: RouteSettings(name: 'chat_detail_$newChatId'),
             builder: (_) => ChatDetailScreen(
+              key: ValueKey('chat_$newChatId'),
               chatId: newChatId,
               otherParticipant: AppUser(
-                uid: 'group_placeholder',
+                uid: 'group_$newChatId',
                 email: '',
                 displayName: name,
                 photoUrl: groupIconUrl,

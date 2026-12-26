@@ -1,30 +1,36 @@
 {
   "rules": {
     "presence": {
+      ".read": "auth != null",
       "$uid": {
-        ".read": "auth != null",
         ".write": "auth != null && auth.uid === $uid"
       }
     },
     "typing": {
       "$chatId": {
+        ".read": "auth != null",
         "$uid": {
-          ".read": "auth != null",
           ".write": "auth != null && auth.uid === $uid"
         }
       }
     },
     "calls": {
       "$callId": {
-        ".read": "auth != null && (data.child('from').val() === auth.uid || data.child('receiverId').val() === auth.uid || data.child('participants').child(auth.uid).exists())",
-        ".write": "auth != null && (!data.exists() || data.child('from').val() === auth.uid || data.child('receiverId').val() === auth.uid || data.child('participants').child(auth.uid).exists() || newData.child('from').val() === auth.uid || newData.child('receiverId').val() === auth.uid || newData.child('participants').child(auth.uid).exists())"
+        ".read": "auth != null && (!data.exists() || data.child('from').val() === auth.uid || data.child('participants').child(auth.uid).exists() || data.child('receiverId').val() === auth.uid || data.child('to').val() === auth.uid)",
+        ".write": "auth != null && ((!data.exists() && newData.child('from').val() === auth.uid) || (data.exists() && (data.child('from').val() === auth.uid || data.child('participants').child(auth.uid).exists() || data.child('receiverId').val() === auth.uid || data.child('to').val() === auth.uid)))",
+        ".validate": "!data.exists() || newData.child('from').val() === data.child('from').val()",
+        "participants": {
+          "$user": {
+            ".validate": "!data.parent().parent().exists() || data.exists()"
+          }
+        }
       }
     },
     "userIncoming": {
       "$uid": {
         ".read": "auth != null && auth.uid === $uid",
         "$callId": {
-          ".write": "auth != null && (auth.uid === $uid || !newData.exists() || newData.child('from').val() === auth.uid)"
+          ".write": "auth != null && ((!newData.exists() && (auth.uid === $uid || data.child('from').val() === auth.uid)) || (newData.child('from').val() === auth.uid && root.child('calls').child($callId).child('from').val() === auth.uid && root.child('calls').child($callId).child('participants').child($uid).exists()))"
         }
       }
     }

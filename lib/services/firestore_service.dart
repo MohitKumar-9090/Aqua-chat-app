@@ -13,10 +13,12 @@ class FirestoreService {
   final Map<String, Stream<String?>> _connectionStatusStreamCache = {};
   Stream<List<AppUser>>? _discoverUsersStreamCache;
 
+  Future<void> setTheme(String uid, String value) => _db.collection('users').doc(uid).update({'themeMode': value, 'settings.theme': value});
+
   // Update FCM token for push notifications
   Future<void> updateFCMToken(String uid, String token) async {
     try {
-      await _db.collection('users').doc(uid).set({
+      await _db.collection('users').doc(uid).collection('private').doc('push').set({
         'fcmTokens': FieldValue.arrayUnion([token]),
       }, SetOptions(merge: true));
     } catch (e) {
@@ -27,7 +29,7 @@ class FirestoreService {
   // Remove FCM token (used during logout)
   Future<void> removeFCMToken(String uid, String token) async {
     try {
-      await _db.collection('users').doc(uid).update({
+      await _db.collection('users').doc(uid).collection('private').doc('push').update({
         'fcmTokens': FieldValue.arrayRemove([token]),
       });
     } catch (e) {
@@ -117,7 +119,16 @@ class FirestoreService {
   }
 
   // Get user data
+  final Map<String, AppUser> _userDataCache = {};
+  final Map<String, DateTime> _userDataCacheTime = {};
+
   Future<AppUser?> getUserData(String uid) async {
+    if (uid.isEmpty) return null;
+    final cached = _userDataCache[uid];
+    final cacheTime = _userDataCacheTime[uid];
+    if (cached != null && cacheTime != null && DateTime.now().difference(cacheTime).inSeconds < 120) {
+      return cached;
+    }
     AppLogger.debug(
       "[FirestoreService] getUserData() requested for UID: $uid at path: /users/$uid",
     );
@@ -127,7 +138,10 @@ class FirestoreService {
         AppLogger.debug(
           "[FirestoreService] getUserData() SUCCESS for UID: $uid",
         );
-        return AppUser.fromMap(doc.data() as Map<String, dynamic>, uid);
+        final user = AppUser.fromMap(doc.data() as Map<String, dynamic>, uid);
+        _userDataCache[uid] = user;
+        _userDataCacheTime[uid] = DateTime.now();
+        return user;
       }
       AppLogger.debug(
         "[FirestoreService] getUserData() NOT FOUND for UID: $uid",
@@ -137,6 +151,7 @@ class FirestoreService {
       AppLogger.error(
         "[FirestoreService] getUserData() ERROR at /users/$uid: $e",
       );
+      if (cached != null) return cached;
       rethrow;
     }
   }
@@ -153,7 +168,7 @@ class FirestoreService {
     AppLogger.debug(
       "[FirestoreService] users stream requested at path: /users",
     );
-    debugPrint("[PERF_PROFILE] START: Discover query");
+    AppLogger.debug("[PERF_PROFILE] START: Discover query");
     final sw = Stopwatch()..start();
     bool isFirstEvent = true;
 
@@ -164,8 +179,8 @@ class FirestoreService {
         .map((snapshot) {
           if (isFirstEvent) {
             sw.stop();
-            debugPrint("[PERF_PROFILE] END: Discover query");
-            debugPrint("[PERF_PROFILE] Duration: ${sw.elapsedMilliseconds} ms");
+            AppLogger.debug("[PERF_PROFILE] END: Discover query");
+            AppLogger.debug("[PERF_PROFILE] Duration: ${sw.elapsedMilliseconds} ms");
             isFirstEvent = false;
           }
 
@@ -221,10 +236,10 @@ class FirestoreService {
 
     controller.onListen = () {
       final platform = kIsWeb ? 'WEB' : 'NATIVE';
-      print("[STARTUP_TRACE_4] [$platform] getUserStream() onListen triggered | uid=$uid");
+      AppLogger.debug("[STARTUP_TRACE_4] [$platform] getUserStream() onListen triggered | uid=$uid");
       if (cancelTimer != null && cancelTimer!.isActive) {
         cancelTimer!.cancel();
-        print("[STARTUP_TRACE_4] [$platform] getUserStream() cancel timer aborted | uid=$uid");
+        AppLogger.debug("[STARTUP_TRACE_4] [$platform] getUserStream() cancel timer aborted | uid=$uid");
         AppLogger.debug(
           "[FirestoreService] getUserStream() cancel timer aborted for UID: $uid - reusing active subscription",
         );
@@ -233,14 +248,14 @@ class FirestoreService {
       AppLogger.debug(
         "[FirestoreService] getUserStream() cache stream started listening for UID: $uid",
       );
-      print("[STARTUP_TRACE_4] [$platform] Subscribing to Firestore /users/$uid doc snapshots");
+      AppLogger.debug("[STARTUP_TRACE_4] [$platform] Subscribing to Firestore /users/$uid doc snapshots");
       firestoreSub = _db
           .collection('users')
           .doc(uid)
           .snapshots()
           .listen(
             (doc) {
-              print("[STARTUP_TRACE_4] [$platform] Firestore snapshot received | uid=$uid | exists=${doc.exists}");
+              AppLogger.debug("[STARTUP_TRACE_4] [$platform] Firestore snapshot received | uid=$uid | exists=${doc.exists}");
               if (doc.exists) {
                 latestUser = AppUser.fromMap(doc.data()!, doc.id);
                 controller.add(
@@ -251,21 +266,21 @@ class FirestoreService {
               }
             },
             onError: (e) {
-              print("[STARTUP_TRACE_4] [$platform] Firestore snapshot ERROR | uid=$uid | error=$e");
+              AppLogger.debug("[STARTUP_TRACE_4] [$platform] Firestore snapshot ERROR | uid=$uid | error=$e");
               AppLogger.error(
                 "[FirestoreService] getUserStream Firestore error for UID: $uid: $e",
               );
             },
           );
 
-      print("[STARTUP_TRACE_5] [$platform] Subscribing to RTDB presence/$uid onValue events");
+      AppLogger.debug("[STARTUP_TRACE_5] [$platform] Subscribing to RTDB presence/$uid onValue events");
       presenceSub = FirebaseDatabase.instance
           .ref('presence/$uid')
           .onValue
           .listen(
             (event) {
               final snap = event.snapshot;
-              print("[STARTUP_TRACE_5] [$platform] RTDB presence event received | uid=$uid | exists=${snap.exists} | value=${snap.value}");
+              AppLogger.debug("[STARTUP_TRACE_5] [$platform] RTDB presence event received | uid=$uid | exists=${snap.exists} | value=${snap.value}");
               AppLogger.debug(
                 "[FirestoreService] getUserStream() RTDB event path: presence/$uid, exists: ${snap.exists}",
               );
@@ -315,7 +330,7 @@ class FirestoreService {
               }
             },
             onError: (e) {
-              print("[STARTUP_TRACE_5] [$platform] RTDB presence event ERROR | uid=$uid | error=$e");
+              AppLogger.debug("[STARTUP_TRACE_5] [$platform] RTDB presence event ERROR | uid=$uid | error=$e");
               AppLogger.error(
                 "[FirestoreService] getUserStream Presence error for UID: $uid: $e",
               );
@@ -438,6 +453,10 @@ class FirestoreService {
             'receiverId': receiverId,
             'status': 'pending',
             'createdAt': FieldValue.serverTimestamp(),
+            if (sender?.displayName != null) 'senderName': sender!.displayName,
+            if (sender?.username != null) 'senderUsername': sender!.username,
+            if (sender?.photoUrl != null) 'senderPhotoUrl': sender!.photoUrl,
+            if (sender?.bio != null) 'senderBio': sender!.bio,
           });
     } catch (e) {
       AppLogger.error("[FirestoreService] sendConnectionRequest ERROR: $e");
@@ -620,7 +639,7 @@ class FirestoreService {
       "[FirestoreService] getConnections() initialized with ${connectionIds.length} ids: $connectionIds",
     );
 
-    debugPrint("[PERF_PROFILE] START: Connections query");
+    AppLogger.debug("[PERF_PROFILE] START: Connections query");
     final sw = Stopwatch()..start();
     bool isFirstEvent = true;
 
@@ -724,8 +743,8 @@ class FirestoreService {
 
           if (isFirstEvent) {
             sw.stop();
-            debugPrint("[PERF_PROFILE] END: Connections query");
-            debugPrint("[PERF_PROFILE] Duration: ${sw.elapsedMilliseconds} ms");
+            AppLogger.debug("[PERF_PROFILE] END: Connections query");
+            AppLogger.debug("[PERF_PROFILE] Duration: ${sw.elapsedMilliseconds} ms");
             isFirstEvent = false;
           }
 

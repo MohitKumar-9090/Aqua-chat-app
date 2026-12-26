@@ -1,9 +1,7 @@
-import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:firebase_core/firebase_core.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'firebase_options.dart';
 import 'utils/theme.dart';
 import 'utils/navigation.dart';
@@ -26,48 +24,31 @@ import 'screens/settings/force_update_screen.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-
-  // Initialize .env
   try {
-    await dotenv.load(fileName: ".env");
-  } catch (e) {
-    debugPrint(
-      "Warning: .env file not found. Ensure it exists in the root directory.",
+    await Firebase.initializeApp(
+      options: DefaultFirebaseOptions.currentPlatform,
     );
+  } catch (_) {
+    runApp(
+      const MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: Text('Unable to start Aqua Chat. Please restart the app.'),
+          ),
+        ),
+      ),
+    );
+    return;
   }
-
-  final platform = kIsWeb ? 'WEB' : 'NATIVE';
-  print("[STARTUP_TRACE_1] [$platform] Firebase.initializeApp() STARTING | projectId=${DefaultFirebaseOptions.currentPlatform.projectId} | databaseURL=${DefaultFirebaseOptions.currentPlatform.databaseURL}");
-  // Initialize Firebase
-  debugPrint("[PERF_PROFILE] START: Firebase initialization");
-  final firebaseSw = Stopwatch()..start();
-  try {
-    await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
-    print("[STARTUP_TRACE_1] [$platform] Firebase.initializeApp() SUCCESS");
-  } catch (e) {
-    print("[STARTUP_TRACE_1] [$platform] Firebase.initializeApp() FAILED: $e");
-  }
-  firebaseSw.stop();
-  debugPrint("[PERF_PROFILE] END: Firebase initialization");
-  debugPrint("[PERF_PROFILE] Duration: ${firebaseSw.elapsedMilliseconds} ms");
-
-  // RUN PRODUCTION SCHEMA AUDIT
-  // SchemaVerifier.runFullAudit();
-
-  print("[STARTUP_TRACE_10] [$platform] NotificationService.initialize() STARTING");
-  // Initialize Notifications
   final notificationService = NotificationService();
-  try {
-    await notificationService.initialize();
-    print("[STARTUP_TRACE_10] [$platform] NotificationService.initialize() SUCCESS");
-  } catch (e) {
-    print("[STARTUP_TRACE_10] [$platform] NotificationService.initialize() FAILED: $e");
-  }
+  final authProvider = AuthProvider(autoInitialize: false);
+  await authProvider.initialize();
+  notificationService.initialize().catchError((Object _) {});
 
   runApp(
     MultiProvider(
       providers: [
-        ChangeNotifierProvider(create: (_) => AuthProvider()),
+        ChangeNotifierProvider.value(value: authProvider),
         ChangeNotifierProvider(create: (_) => VersionService()..initialize()),
         ChangeNotifierProvider.value(value: CallManager.instance),
         Provider(create: (_) => FirestoreService()),
@@ -94,7 +75,9 @@ class MyApp extends StatelessWidget {
     final themeModeStr = context.select<AuthProvider, String>(
       (auth) => auth.appUser?.themeMode ?? 'light',
     );
-    final isDark = themeModeStr == 'dark';
+    final isDark = themeModeStr == 'system'
+        ? MediaQuery.platformBrightnessOf(context) == Brightness.dark
+        : themeModeStr == 'dark';
 
     // Defer system UI style update to avoid platform channel call in build()
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -103,20 +86,28 @@ class MyApp extends StatelessWidget {
           statusBarColor: Colors.transparent,
           statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
           statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
-          systemNavigationBarColor: isDark ? const Color(0xFF0D1117) : const Color(0xFFF8FEFF),
-          systemNavigationBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+          systemNavigationBarColor: isDark
+              ? const Color(0xFF0D1117)
+              : const Color(0xFFF8FEFF),
+          systemNavigationBarIconBrightness: isDark
+              ? Brightness.light
+              : Brightness.dark,
         ),
       );
     });
 
     return MaterialApp(
-      title: 'Aqua chat',
+      title: 'Aqua Chat',
       navigatorKey: navigatorKey,
       navigatorObservers: [CallNavigatorObserver()],
       debugShowCheckedModeBanner: false,
       theme: AppTheme.lightTheme,
       darkTheme: AppTheme.darkTheme,
-      themeMode: isDark ? ThemeMode.dark : ThemeMode.light,
+      themeMode: themeModeStr == 'system'
+          ? ThemeMode.system
+          : isDark
+          ? ThemeMode.dark
+          : ThemeMode.light,
       home: const AuthWrapper(),
     );
   }
@@ -133,6 +124,30 @@ class AuthWrapper extends StatelessWidget {
     }
 
     final authProvider = Provider.of<AuthProvider>(context);
+
+    // Wait for initial Firebase auth session restoration check to avoid premature login navigation
+    if (!authProvider.isInitialized || authProvider.isRestoring) {
+      return Scaffold(
+        backgroundColor: const Color(0xFF0F1E26),
+        body: Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Image.asset('assets/icon/app_icon.png', width: 80, height: 80),
+              const SizedBox(height: 24),
+              const SizedBox(
+                width: 24,
+                height: 24,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2.5,
+                  color: Color(0xFF00A884),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
 
     if (authProvider.isAuthenticated) {
       return const MainNavigation();

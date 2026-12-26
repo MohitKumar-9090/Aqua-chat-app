@@ -52,21 +52,25 @@ class ChatModel {
 
     return ChatModel(
       id: id,
-      title: data['title'] ?? '',
+      title: data['name'] ?? data['title'] ?? '',
       type: data['type'] ?? 'direct',
       lastMessage: msg,
       lastMessageAt: data['lastMessageAt'] != null
           ? (data['lastMessageAt'] is Timestamp
                 ? (data['lastMessageAt'] as Timestamp).toDate()
                 : DateTime.tryParse(data['lastMessageAt'].toString()))
-          : null,
-      participants: List<String>.from(data['participants'] ?? []),
+          : (data['updatedAt'] is Timestamp
+                ? (data['updatedAt'] as Timestamp).toDate()
+                : null),
+      participants: List<String>.from(
+        data['participantIds'] ?? data['participants'] ?? [],
+      ),
       participantIds: List<String>.from(data['participantIds'] ?? []),
       unreadCounts: Map<String, int>.from(data['unreadCounts'] ?? {}),
       description: data['description'],
-      groupIcon: data['groupIcon'],
-      admins: List<String>.from(data['admins'] ?? []),
-      creatorId: data['creatorId'],
+      groupIcon: data['avatarUrl'] ?? data['groupIcon'],
+      admins: List<String>.from(data['adminIds'] ?? data['admins'] ?? []),
+      creatorId: data['createdBy'] ?? data['creatorId'],
       settingsLocked: data['settingsLocked'] ?? false,
       messagesRestricted: data['messagesRestricted'] ?? false,
       joinApprovalRequired: data['joinApprovalRequired'] ?? false,
@@ -100,7 +104,8 @@ class ChatModel {
 
   bool isValid() {
     if (id.isEmpty) return false;
-    if (type != 'direct' && type != 'group' && type != 'announcement') return false;
+    if (type != 'direct' && type != 'group' && type != 'announcement')
+      return false;
     if (participantIds.isEmpty) return false;
     if (type == 'direct' && participantIds.length < 2) return false;
     return true;

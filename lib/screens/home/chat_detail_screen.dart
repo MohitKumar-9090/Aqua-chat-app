@@ -1,3 +1,4 @@
+import 'saved_messages_screen.dart';
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -52,7 +53,8 @@ class ChatDetailScreen extends StatefulWidget {
   State<ChatDetailScreen> createState() => _ChatDetailScreenState();
 }
 
-class _ChatDetailScreenState extends State<ChatDetailScreen> {
+class _ChatDetailScreenState extends State<ChatDetailScreen>
+    with WidgetsBindingObserver {
   final TextEditingController _messageController = TextEditingController();
   final ImagePicker _picker = ImagePicker();
   final AudioRecorder _audioRecorder = AudioRecorder();
@@ -67,6 +69,8 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
   final List<MessageModel> _pendingMessages = [];
   final Map<String, String> _pendingMessageStatuses = {};
   final Map<String, DateTime> _sendStartTime = {};
+  final Set<String> _markedAsReadMessageIds = {};
+  Timer? _markReadDebounceTimer;
 
   String? _currentChatId;
   bool _isRecording = false;
@@ -83,22 +87,62 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
 
   final _openStopwatch = Stopwatch()..start();
 
+  String _computeCanonicalChatId() {
+    final otherUid = widget.otherParticipant.uid.trim();
+    final isGroup =
+        otherUid.startsWith('group_') ||
+        (widget.chatId != null && widget.chatId!.startsWith('group_'));
+    if (isGroup) {
+      final id =
+          widget.chatId ??
+          (otherUid.startsWith('group_') ? otherUid.substring(6) : otherUid);
+      return ChatService.resolveChatId(id);
+    }
+
+    final authProvider = Provider.of<AuthProvider>(context, listen: false);
+    final currentUid =
+        authProvider.appUser?.uid ?? authProvider.firebaseUser?.uid;
+    if (currentUid != null && currentUid.isNotEmpty && otherUid.isNotEmpty) {
+      return ChatService.directChatId(currentUid, otherUid);
+    }
+
+    if (widget.chatId != null && widget.chatId!.isNotEmpty) {
+      return ChatService.resolveChatId(widget.chatId!);
+    }
+    return '';
+  }
+
+  String get _canonicalChatId {
+    final computed = _computeCanonicalChatId();
+    if (computed.isNotEmpty) return computed;
+    return _currentChatId ?? '';
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final canonicalId = _computeCanonicalChatId();
+    _currentChatId = canonicalId.isNotEmpty ? canonicalId : widget.chatId;
+    NotificationService.activeChatId = _currentChatId;
+
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _openStopwatch.stop();
-      AppLogger.debug("[PERF_PROFILE] Time taken to open ChatDetailScreen: ${_openStopwatch.elapsedMilliseconds} ms");
+      AppLogger.debug(
+        "[PERF_PROFILE] Time taken to open ChatDetailScreen: ${_openStopwatch.elapsedMilliseconds} ms",
+      );
       _initChatIfMissing();
       _precheckCanSend();
     });
-    _currentChatId = widget.chatId;
-    NotificationService.activeChatId = _currentChatId;
+
     if (CallManager.instance.isCallActive) {
-      CallDebugService.log('OPEN_CHAT_DURING_CALL', data: {
-        'chatId': widget.chatId,
-        'otherUid': widget.otherParticipant.uid,
-      });
+      CallDebugService.log(
+        'OPEN_CHAT_DURING_CALL',
+        data: {
+          'chatId': _currentChatId,
+          'otherUid': widget.otherParticipant.uid,
+        },
+      );
     }
     _messageController.addListener(_handleTextChange);
     _messageFocusNode.addListener(() {
@@ -108,7 +152,46 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
         }
       });
     });
-    if (_currentChatId != null) {
+    if (_currentChatId != null && _currentChatId!.isNotEmpty) {
+      _markRead();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant ChatDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.chatId != widget.chatId ||
+        oldWidget.otherParticipant.uid != widget.otherParticipant.uid) {
+      _resetChatState();
+    }
+  }
+
+  void _resetChatState() {
+    _markReadDebounceTimer?.cancel();
+    _pendingMessages.clear();
+    _pendingMessageStatuses.clear();
+    _sendStartTime.clear();
+    _markedAsReadMessageIds.clear();
+    _messageCache.clear();
+    _selectedMessageIds.clear();
+    _isSelectionMode = false;
+    _replyingTo = null;
+    _canSendCachedValue = true;
+
+    final canonicalId = _computeCanonicalChatId();
+    _currentChatId = canonicalId.isNotEmpty ? canonicalId : widget.chatId;
+    NotificationService.activeChatId = _currentChatId;
+
+    _initChatIfMissing();
+    _precheckCanSend();
+    if (_currentChatId != null && _currentChatId!.isNotEmpty) {
+      _markRead();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _canonicalChatId.isNotEmpty) {
       _markRead();
     }
   }
@@ -122,50 +205,78 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
     // Trigger typing indicator
     final authProvider = Provider.of<AuthProvider>(context, listen: false);
     final typingService = Provider.of<TypingService>(context, listen: false);
-    if (authProvider.firebaseUser != null && _currentChatId != null) {
-      typingService.setTyping(_currentChatId!, authProvider.firebaseUser!.uid);
+    final chatId = _canonicalChatId;
+    if (authProvider.firebaseUser != null && chatId.isNotEmpty) {
+      typingService.setTyping(chatId, authProvider.firebaseUser!.uid);
     }
   }
 
-  void _markRead() {
+  void _markRead({List<MessageModel>? unreadMessages}) {
     final uid = Provider.of<AuthProvider>(
       context,
       listen: false,
     ).firebaseUser?.uid;
-    if (uid != null && _currentChatId != null) {
+    final chatId = _canonicalChatId;
+    if (uid != null && chatId.isNotEmpty) {
       final chatService = Provider.of<ChatService>(context, listen: false);
-      chatService.markMessagesAsDelivered(_currentChatId!, uid);
-      chatService.markMessagesAsSeen(_currentChatId!, uid);
+      _markReadDebounceTimer?.cancel();
+      _markReadDebounceTimer = Timer(const Duration(milliseconds: 150), () {
+        chatService.markMessagesAsRead(
+          chatId,
+          uid,
+          unreadMessages: unreadMessages,
+        );
+      });
     }
   }
 
   @override
   void dispose() {
-    NotificationService.activeChatId = null;
+    WidgetsBinding.instance.removeObserver(this);
+    _markReadDebounceTimer?.cancel();
+    if (NotificationService.activeChatId == _currentChatId) {
+      NotificationService.activeChatId = null;
+    }
+    _pendingMessages.clear();
+    _pendingMessageStatuses.clear();
+    _markedAsReadMessageIds.clear();
     _messageController.removeListener(_handleTextChange);
     _messageController.dispose();
     _searchController.dispose();
     _scrollController.dispose();
     _audioRecorder.dispose();
     _messageFocusNode.dispose();
+    try {
+      Provider.of<ChatService>(
+        context,
+        listen: false,
+      ).evictChatCache(_canonicalChatId);
+    } catch (_) {}
     super.dispose();
   }
 
   Future<void> _initChatIfMissing() async {
-    if (_currentChatId == null) {
+    final canonicalId = _computeCanonicalChatId();
+    if (canonicalId.isNotEmpty && _currentChatId != canonicalId) {
+      _currentChatId = canonicalId;
+      NotificationService.activeChatId = _currentChatId;
+      if (mounted) setState(() {});
+    }
+
+    final otherUid = widget.otherParticipant.uid.trim();
+    if (!otherUid.startsWith('group_')) {
       final authProvider = Provider.of<AuthProvider>(context, listen: false);
       final chatService = Provider.of<ChatService>(context, listen: false);
-      final currentUser = authProvider.appUser!;
-
-      _currentChatId = await chatService.getOrCreateDirectChat(
-        currentUser.uid,
-        widget.otherParticipant.uid,
-        widget.otherParticipant.displayName ?? 'User',
-      );
-      NotificationService.activeChatId = _currentChatId;
-      setState(() {});
-      _markRead();
+      final currentUser = authProvider.appUser;
+      if (currentUser != null && otherUid.isNotEmpty) {
+        chatService.getOrCreateDirectChat(
+          currentUser.uid,
+          otherUid,
+          widget.otherParticipant.displayName ?? 'User',
+        );
+      }
     }
+    _markRead();
   }
 
   List<MessageModel> get _selectedMessages {
@@ -192,44 +303,32 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
       final authProvider = Provider.of<AuthProvider>(context, listen: false);
       final currentUser = authProvider.appUser;
       if (currentUser == null) return;
-      
-      final isGroupChat = _currentChatId != null && _currentChatId!.startsWith('group_');
+
+      final isGroupChat =
+          _currentChatId != null &&
+          (widget.otherParticipant.uid.startsWith('group_') ||
+              _currentChatId!.startsWith('group_'));
       if (isGroupChat) {
-        if (mounted) {
-          setState(() {
-            _canSendCachedValue = true;
-          });
-        }
+        if (mounted) setState(() => _canSendCachedValue = true);
         return;
       }
 
-      final isBlockedByMe = currentUser.blockedUsers.contains(widget.otherParticipant.uid);
-      final isBlockedByOther = currentUser.blockedBy.contains(widget.otherParticipant.uid);
-      final isBlocked = isBlockedByMe || isBlockedByOther;
+      final isBlockedByMe = currentUser.blockedUsers.contains(
+        widget.otherParticipant.uid,
+      );
+      final isBlockedByOther = currentUser.blockedBy.contains(
+        widget.otherParticipant.uid,
+      );
+      if (isBlockedByMe || isBlockedByOther) {
+        if (mounted) setState(() => _canSendCachedValue = false);
+        return;
+      }
 
-      if (isBlocked) {
-        if (mounted) {
-          setState(() {
-            _canSendCachedValue = false;
-          });
-        }
-        return;
-      }
-      
-      final connected = currentUser.friendIds.contains(widget.otherParticipant.uid);
-      if (!connected) {
-        if (mounted) {
-          setState(() {
-            _canSendCachedValue = false;
-          });
-        }
-        return;
-      }
-      
+      final connected = currentUser.friendIds.contains(
+        widget.otherParticipant.uid,
+      );
       if (mounted) {
-        setState(() {
-          _canSendCachedValue = true;
-        });
+        setState(() => _canSendCachedValue = connected);
       }
     } catch (e) {
       AppLogger.error("[ChatDetailScreen] error during precheck: $e");
@@ -237,58 +336,62 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
   }
 
   Future<bool> _canSendToPeer() async {
-    await _precheckCanSend();
-    
-    if (!_canSendCachedValue) {
-      // Active Room Verification fallback check to bypass sync lag issues on reconnection
-      final authProvider = Provider.of<AuthProvider>(context, listen: false);
-      final currentUser = authProvider.appUser;
-      if (currentUser != null) {
-        final isBlockedByMe = currentUser.blockedUsers.contains(widget.otherParticipant.uid);
-        final isBlockedByOther = currentUser.blockedBy.contains(widget.otherParticipant.uid);
-        if (!isBlockedByMe && !isBlockedByOther) {
-          final connectionService = Provider.of<ConnectionService>(context, listen: false);
-          final actuallyConnected = await connectionService.isConnected(
-            currentUser.uid,
-            widget.otherParticipant.uid,
-          );
-          if (actuallyConnected) {
-            if (mounted) {
-              setState(() {
-                _canSendCachedValue = true;
-              });
-            }
-            return true;
-          }
-        }
-      }
+    final authProvider = Provider.of<AuthProvider>(context, listen: false);
+    final currentUser = authProvider.appUser;
+    if (currentUser == null) return true;
 
+    final isGroupChat =
+        _currentChatId != null &&
+        (widget.otherParticipant.uid.startsWith('group_') ||
+            _currentChatId!.startsWith('group_'));
+    if (isGroupChat) return true;
+
+    final isBlockedByMe = currentUser.blockedUsers.contains(
+      widget.otherParticipant.uid,
+    );
+    final isBlockedByOther = currentUser.blockedBy.contains(
+      widget.otherParticipant.uid,
+    );
+    if (isBlockedByMe || isBlockedByOther) {
       if (mounted) {
-        final authProvider = Provider.of<AuthProvider>(context, listen: false);
-        final currentUser = authProvider.appUser;
-        if (currentUser != null) {
-          final isBlockedByMe = currentUser.blockedUsers.contains(widget.otherParticipant.uid);
-          final isBlockedByOther = currentUser.blockedBy.contains(widget.otherParticipant.uid);
-          final isBlocked = isBlockedByMe || isBlockedByOther;
-
-          if (isBlocked) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('You cannot send messages to this contact.'),
-                backgroundColor: kErrorColor,
-              ),
-            );
-          } else {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Connect first to continue.')),
-            );
-          }
-        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('You cannot send messages to this contact.'),
+            backgroundColor: kErrorColor,
+          ),
+        );
       }
       return false;
     }
-    
-    return true;
+
+    if (_canSendCachedValue ||
+        currentUser.friendIds.contains(widget.otherParticipant.uid)) {
+      _canSendCachedValue = true;
+      return true;
+    }
+
+    // Active Room Verification fallback check only when not cached in memory
+    final connectionService = Provider.of<ConnectionService>(
+      context,
+      listen: false,
+    );
+    final actuallyConnected = await connectionService.isConnected(
+      currentUser.uid,
+      widget.otherParticipant.uid,
+    );
+    if (actuallyConnected) {
+      if (mounted) {
+        setState(() => _canSendCachedValue = true);
+      }
+      return true;
+    }
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Connect first to continue.')),
+      );
+    }
+    return false;
   }
 
   void _enterSelectionMode(MessageModel message) {
@@ -404,6 +507,8 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
     String type = 'text',
     String? mediaUrl,
     String? fileName,
+    String? overrideTargetChatId,
+    String? overrideReceiverId,
   }) async {
     final text = _messageController.text.trim();
     if (text.isEmpty && mediaUrl == null) return;
@@ -420,7 +525,7 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
     final authProvider = Provider.of<AuthProvider>(context, listen: false);
     final chatService = Provider.of<ChatService>(context, listen: false);
 
-    await _initChatIfMissing();
+    _initChatIfMissing();
 
     if (!mounted) return;
 
@@ -428,11 +533,39 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
     final clientCreatedAt = DateTime.now().millisecondsSinceEpoch;
     final clientCreatedAtStr = clientCreatedAt.toString();
 
+    // 1. DETERMINISTIC CONVERSATION & PARTICIPANT LOCK-IN
+    final targetChatId = overrideTargetChatId ?? _canonicalChatId;
+    final targetReceiverId =
+        overrideReceiverId ?? widget.otherParticipant.uid.trim();
+    if (targetChatId.isEmpty) {
+      AppLogger.error(
+        "[ChatDetailScreen] _sendMessage aborted: targetChatId is empty",
+      );
+      return;
+    }
+
+    // Direct chat isolation guard: ensure this chat ID strictly belongs to currentUser and targetReceiverId
+    if (targetChatId.startsWith('direct_')) {
+      final parts = targetChatId.substring(7).split('_');
+      if (parts.length != 2 ||
+          !parts.contains(currentUser.uid) ||
+          !parts.contains(targetReceiverId)) {
+        AppLogger.error(
+          "[ChatDetailScreen] CROSS-CHAT CONTAMINATION PREVENTED: targetChatId $targetChatId does not match participant pair (${currentUser.uid}, $targetReceiverId)",
+        );
+        return;
+      }
+    }
+
+    _currentChatId = targetChatId;
+
     // Create optimistic message model
     final message = MessageModel(
       id: 'temp_$clientCreatedAt', // Temp ID representing local optimistic message
       senderId: currentUser.uid,
       senderName: currentUser.displayName ?? 'User',
+      chatId: targetChatId,
+      receiverId: targetReceiverId,
       type: type,
       body: text,
       mediaUrl: mediaUrl,
@@ -457,20 +590,32 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
     });
 
     final optimisticEnd = DateTime.now();
-    debugPrint("[PERF_PROFILE] Step 1: Send Button Clicked at $startTimeClick");
-    debugPrint(
+    AppLogger.debug(
+      "[MESSAGE_PERF] Step 1: Send button tapped at $startTimeClick | chatId: $targetChatId | clientCreatedAt: $clientCreatedAt",
+    );
+    AppLogger.debug(
+      "[PERF_PROFILE] Step 1: Send Button Clicked at $startTimeClick",
+    );
+    AppLogger.debug(
       "[PERF_PROFILE] Step 2: Optimistic UI Update Start: $startTimeClick, End: $optimisticEnd, Duration: ${optimisticEnd.difference(startTimeClick).inMilliseconds} ms",
     );
 
     AppLogger.debug(
-      "[ChatDetailScreen] _sendMessage() starting Firestore write — message type: $type, body: ${message.body}, mediaUrl: $mediaUrl",
+      "[ChatDetailScreen] _sendMessage() starting Firestore write to $targetChatId — message type: $type, body: ${message.body}, mediaUrl: $mediaUrl",
     );
 
-    // Validate connection before Firestore write (non-blocking to UI)
-    final canSend = await _canSendToPeer();
-    if (!canSend) {
-      // Remove optimistic message and abort
+    // Synchronous block check
+    final isBlocked =
+        _isBlockedByMe(currentUser, widget.otherParticipant) ||
+        _isBlockedByOther(currentUser, widget.otherParticipant);
+    if (isBlocked) {
       if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('You cannot send messages to this contact.'),
+            backgroundColor: kErrorColor,
+          ),
+        );
         setState(() {
           _pendingMessages.removeWhere(
             (m) => m.clientCreatedAt == clientCreatedAt,
@@ -481,35 +626,36 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
       return;
     }
 
-    // Asynchronous non-blocking Firestore write
+    // Asynchronous non-blocking Firestore write with strictly bound targetChatId
     final firestoreStart = DateTime.now();
-    debugPrint(
-      "[PERF_PROFILE] Step 3: ChatService.sendMessage() start at $firestoreStart",
+    AppLogger.debug(
+      "[PERF_PROFILE] Step 3: ChatService.sendMessage() start at $firestoreStart for $targetChatId",
     );
 
     chatService
-        .sendMessage(_currentChatId!, message)
+        .sendMessage(targetChatId, message)
         .then((_) {
           final firestoreEnd = DateTime.now();
-          debugPrint(
+          AppLogger.debug(
             "[PERF_PROFILE] Step 4: Firestore Write Success at $firestoreEnd, Duration: ${firestoreEnd.difference(firestoreStart).inMilliseconds} ms",
           );
-          final totalSendDuration = firestoreEnd.difference(startTimeClick).inMilliseconds;
-          AppLogger.debug("[PERF_PROFILE] Time taken to send a message: $totalSendDuration ms");
+          final totalSendDuration = firestoreEnd
+              .difference(startTimeClick)
+              .inMilliseconds;
+          AppLogger.debug(
+            "[PERF_PROFILE] Time taken to send a message: $totalSendDuration ms",
+          );
 
           if (mounted) {
             setState(() {
-              _pendingMessages.removeWhere(
-                (m) => m.clientCreatedAt == clientCreatedAt,
-              );
-              _pendingMessageStatuses.remove(clientCreatedAtStr);
+              _pendingMessageStatuses[clientCreatedAtStr] = 'sent';
             });
           }
         })
         .catchError((e) {
           AppLogger.error("[ChatDetailScreen] Firestore write FAILED: $e");
           final firestoreEnd = DateTime.now();
-          debugPrint(
+          AppLogger.debug(
             "[PERF_PROFILE] Step 4: Firestore Write Failed at $firestoreEnd, Duration: ${firestoreEnd.difference(firestoreStart).inMilliseconds} ms",
           );
 
@@ -531,17 +677,17 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
 
     // Clear typing status
     final typingService = Provider.of<TypingService>(context, listen: false);
-    if (authProvider.firebaseUser != null && _currentChatId != null) {
-      typingService.clearTyping(
-        _currentChatId!,
-        authProvider.firebaseUser!.uid,
-      );
+    if (authProvider.firebaseUser != null && targetChatId.isNotEmpty) {
+      typingService.clearTyping(targetChatId, authProvider.firebaseUser!.uid);
     }
   }
 
-  void _retryMessage(MessageModel message) {
-    _canSendToPeer().then((canSend) {
-      if (!canSend) return;
+  void _retryMessage(MessageModel message) async {
+    _initChatIfMissing();
+    if (!mounted) return;
+
+    final targetChatId = message.chatId ?? _canonicalChatId;
+    if (targetChatId.isEmpty) return;
 
     final clientCreatedAtStr = message.clientCreatedAt.toString();
     setState(() {
@@ -550,24 +696,21 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
 
     final chatService = Provider.of<ChatService>(context, listen: false);
     final firestoreStart = DateTime.now();
-    debugPrint(
-      "[PERF_PROFILE] Step 3 (Retry): ChatService.sendMessage() start at $firestoreStart",
+    AppLogger.debug(
+      "[PERF_PROFILE] Step 3 (Retry): ChatService.sendMessage() start at $firestoreStart for $targetChatId",
     );
 
     chatService
-        .sendMessage(_currentChatId!, message)
+        .sendMessage(targetChatId, message)
         .then((_) {
           final firestoreEnd = DateTime.now();
-          debugPrint(
+          AppLogger.debug(
             "[PERF_PROFILE] Step 4 (Retry): Firestore Write Success at $firestoreEnd, Duration: ${firestoreEnd.difference(firestoreStart).inMilliseconds} ms",
           );
 
           if (mounted) {
             setState(() {
-              _pendingMessages.removeWhere(
-                (m) => m.clientCreatedAt == message.clientCreatedAt,
-              );
-              _pendingMessageStatuses.remove(clientCreatedAtStr);
+              _pendingMessageStatuses[clientCreatedAtStr] = 'sent';
             });
           }
         })
@@ -575,18 +718,21 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
           AppLogger.error(
             "[ChatDetailScreen] Firestore write retry FAILED: $e",
           );
-          final firestoreEnd = DateTime.now();
-          debugPrint(
-            "[PERF_PROFILE] Step 4 (Retry): Firestore Write Failed at $firestoreEnd, Duration: ${firestoreEnd.difference(firestoreStart).inMilliseconds} ms",
-          );
-
           if (mounted) {
             setState(() {
               _pendingMessageStatuses[clientCreatedAtStr] = 'failed';
             });
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: const Text('Retry failed'),
+                action: SnackBarAction(
+                  label: 'Retry',
+                  onPressed: () => _retryMessage(message),
+                ),
+              ),
+            );
           }
         });
-    });
   }
 
   void _pickImage() async {
@@ -626,8 +772,10 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
   }
 
   void _uploadAndSend(File file, String type, {String? fileName}) async {
+    final targetChatId = _canonicalChatId;
+    final targetReceiverId = widget.otherParticipant.uid.trim();
     AppLogger.debug(
-      "[ChatDetailScreen] _uploadAndSend() starting — Selected file path: ${file.path}, type: $type, name: $fileName",
+      "[ChatDetailScreen] _uploadAndSend() starting for $targetChatId — Selected file path: ${file.path}, type: $type, name: $fileName",
     );
     if (!await _canSendToPeer()) return;
     setState(() => _isUploading = true);
@@ -645,7 +793,7 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
 
     final cloudinary = Provider.of<CloudinaryService>(context, listen: false);
     final url = await cloudinary.uploadFile(file, resourceType: resourceType);
-    setState(() => _isUploading = false);
+    if (mounted) setState(() => _isUploading = false);
 
     // Logging media upload results
     AppLogger.debug(
@@ -654,9 +802,15 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
 
     if (url != null) {
       AppLogger.debug(
-        "[ChatDetailScreen] Upload SUCCESS: $url. Sending message...",
+        "[ChatDetailScreen] Upload SUCCESS: $url. Sending message to $targetChatId...",
       );
-      _sendMessage(type: type, mediaUrl: url, fileName: fileName);
+      _sendMessage(
+        type: type,
+        mediaUrl: url,
+        fileName: fileName,
+        overrideTargetChatId: targetChatId,
+        overrideReceiverId: targetReceiverId,
+      );
     } else {
       AppLogger.error("[ChatDetailScreen] Upload FAILED");
       if (mounted) {
@@ -674,13 +828,13 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
     try {
       if (_isRecording) {
         // Stop recording
-          final path = await _audioRecorder.stop();
-          setState(() {
-            _isRecording = false;
-          });
-          _setRecordingPresence(false);
-          AppLogger.debug(
-            "[ChatDetailScreen] Recording stopped. File path: $path",
+        final path = await _audioRecorder.stop();
+        setState(() {
+          _isRecording = false;
+        });
+        _setRecordingPresence(false);
+        AppLogger.debug(
+          "[ChatDetailScreen] Recording stopped. File path: $path",
         );
         if (path != null) {
           _uploadAndSend(File(path), 'voice');
@@ -770,11 +924,13 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
 
   String _formatLastSeen(DateTime lastSeen) {
     final now = DateTime.now();
-    final sameDay = now.year == lastSeen.year &&
+    final sameDay =
+        now.year == lastSeen.year &&
         now.month == lastSeen.month &&
         now.day == lastSeen.day;
     final yesterday = now.subtract(const Duration(days: 1));
-    final wasYesterday = yesterday.year == lastSeen.year &&
+    final wasYesterday =
+        yesterday.year == lastSeen.year &&
         yesterday.month == lastSeen.month &&
         yesterday.day == lastSeen.day;
     final time = DateFormat('h:mm a').format(lastSeen);
@@ -832,10 +988,7 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
     if (_currentChatId == null) {
       return Text(
         _presenceLabel(user),
-        style: TextStyle(
-          fontSize: 12,
-          color: _presenceColor(user),
-        ),
+        style: TextStyle(fontSize: 12, color: _presenceColor(user)),
       );
     }
 
@@ -867,10 +1020,7 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
 
         return Text(
           _presenceLabel(user),
-          style: TextStyle(
-            fontSize: 12,
-            color: _presenceColor(user),
-          ),
+          style: TextStyle(fontSize: 12, color: _presenceColor(user)),
         );
       },
     );
@@ -903,8 +1053,41 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
         icon: const Icon(Icons.close),
         onPressed: _clearSelection,
       ),
-      title: Text('${_selectedMessageIds.length} selected'),
+      title: Text('${_selectedMessageIds.length}'),
       actions: [
+        if (_selectedMessages.length == 1 && _currentChatId != null)
+          IconButton(
+            tooltip: 'Toggle star',
+            icon: const Icon(Icons.star_outline),
+            onPressed: () async {
+              try {
+                final added = await toggleStar(
+                  _currentChatId!,
+                  _selectedMessages.first.id,
+                );
+                if (!mounted) return;
+                _clearSelection();
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(added ? 'Message starred' : 'Star removed'),
+                  ),
+                );
+              } catch (_) {
+                if (mounted)
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Unable to update star.')),
+                  );
+              }
+            },
+          ),
+        if (_selectedMessages.length == 1 &&
+            _selectedMessages.first.senderId == currentUser.uid &&
+            _selectedMessages.first.type == 'text')
+          IconButton(
+            tooltip: 'Edit',
+            icon: const Icon(Icons.edit_outlined),
+            onPressed: () => _editText(_selectedMessages.first),
+          ),
         IconButton(
           tooltip: 'Copy',
           icon: const Icon(Icons.copy),
@@ -980,7 +1163,8 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
     bool isBlocked,
     bool isBlockedByMe,
   ) {
-    final isConnected = currentUser != null && currentUser.friendIds.contains(user.uid);
+    final isConnected =
+        currentUser != null && currentUser.friendIds.contains(user.uid);
     final canCall = !isBlocked;
     return AppBar(
       flexibleSpace: AppTheme.appBarGlass(context),
@@ -1080,6 +1264,10 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
             ),
             const PopupMenuItem(value: 'clear', child: Text('Clear Chat')),
             const PopupMenuItem(value: 'export', child: Text('Export Chat')),
+            const PopupMenuItem(
+              value: 'stars',
+              child: Text('Starred Messages'),
+            ),
             const PopupMenuItem(value: 'media', child: Text('Media & Files')),
             const PopupMenuItem(value: 'report', child: Text('Report User')),
           ],
@@ -1112,6 +1300,15 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
         if (currentUser != null) {
           _showExportOptions(currentUser, peer);
         }
+        break;
+      case 'stars':
+        if (_currentChatId != null)
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => SavedMessagesScreen(chatId: _currentChatId!),
+            ),
+          );
         break;
       case 'media':
         Navigator.push(
@@ -1302,6 +1499,56 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
           backgroundColor: kSuccessColor,
         ),
       );
+    }
+  }
+
+  Future<void> _editText(MessageModel message) async {
+    final chatId = _currentChatId;
+    if (chatId == null) return;
+    var body = message.body;
+    final value = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Edit message'),
+        content: TextFormField(
+          initialValue: body,
+          autofocus: true,
+          minLines: 1,
+          maxLines: 6,
+          maxLength: 4096,
+          onChanged: (text) => body = text,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (body.trim().isNotEmpty) Navigator.pop(ctx, body.trim());
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted ||
+        value == null ||
+        value == message.body ||
+        _currentChatId != chatId)
+      return;
+    try {
+      await context.read<ChatService>().editText(chatId, message, value);
+      if (mounted) _clearSelection();
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Could not edit. Check your connection and reopen the message.',
+            ),
+          ),
+        );
     }
   }
 
@@ -1519,7 +1766,9 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
     final firestoreService = Provider.of<FirestoreService>(context);
 
     final isGroup =
-        _currentChatId != null && _currentChatId!.startsWith('group_');
+        _currentChatId != null &&
+        (widget.otherParticipant.uid.startsWith('group_') ||
+            _currentChatId!.startsWith('group_'));
     if (isGroup) {
       return StreamBuilder<DocumentSnapshot>(
         stream: FirebaseFirestore.instance
@@ -1593,14 +1842,6 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                 ),
                 actions: [
                   IconButton(
-                    icon: const Icon(Icons.videocam_outlined),
-                    onPressed: () => _showGroupCallSimulation(true, title),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.call_outlined),
-                    onPressed: () => _showGroupCallSimulation(false, title),
-                  ),
-                  IconButton(
                     icon: const Icon(Icons.more_vert),
                     onPressed: () {
                       Navigator.push(
@@ -1619,15 +1860,22 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                   if (_isUploading) const LinearProgressIndicator(),
                   Expanded(
                     child: StreamBuilder<List<MessageModel>>(
-                      stream: chatService.getMessages(_currentChatId!),
+                      stream: chatService.getMessages(_canonicalChatId),
                       builder: (context, snapshot) {
                         if (!snapshot.hasData)
                           return const Center(
                             child: CircularProgressIndicator(),
                           );
 
-                        final remoteMessages = snapshot.data!;
+                        final remoteMessages = snapshot.data!
+                            .where(
+                              (m) =>
+                                  m.chatId == null ||
+                                  m.chatId == _canonicalChatId,
+                            )
+                            .toList();
                         final remoteClientCreatedAts = remoteMessages
+                            .where((m) => m.senderId == currentUser?.uid)
                             .map((m) => m.clientCreatedAt)
                             .where((c) => c != null)
                             .toSet();
@@ -1643,6 +1891,11 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                         final uniquePending = _pendingMessages
                             .where(
                               (pm) =>
+                                  pm.chatId == null ||
+                                  pm.chatId == _canonicalChatId,
+                            )
+                            .where(
+                              (pm) =>
                                   pm.clientCreatedAt == null ||
                                   !remoteClientCreatedAts.contains(
                                     pm.clientCreatedAt,
@@ -1650,21 +1903,34 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                             )
                             .toList();
 
-                        final messages = [...uniquePending, ...remoteMessages];
+                        final messages = [...uniquePending, ...remoteMessages]
+                            .where(
+                              (m) =>
+                                  currentUser == null ||
+                                  m.isVisibleTo(currentUser.uid),
+                            )
+                            .toList();
                         messages.sort(
                           (a, b) => b.createdAt.compareTo(a.createdAt),
                         );
 
-                        // Auto-mark as read
-                        if (messages.isNotEmpty) {
-                          final lastMessage = messages.first;
-                          final uid = currentUser?.uid;
-                          if (lastMessage.senderId != uid &&
-                              !lastMessage.seenBy.contains(uid)) {
-                            WidgetsBinding.instance.addPostFrameCallback((_) {
-                              _markRead();
-                            });
+                        // Auto-mark as read without duplicate triggering
+                        final unreadPeerMessages = messages
+                            .where(
+                              (m) =>
+                                  m.senderId != currentUser?.uid &&
+                                  !m.seenBy.contains(currentUser?.uid) &&
+                                  !_markedAsReadMessageIds.contains(m.id),
+                            )
+                            .toList();
+
+                        if (unreadPeerMessages.isNotEmpty) {
+                          for (final m in unreadPeerMessages) {
+                            _markedAsReadMessageIds.add(m.id);
                           }
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            _markRead(unreadMessages: unreadPeerMessages);
+                          });
                         }
 
                         return ListView.builder(
@@ -1741,7 +2007,7 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
               children: [
                 if (_isUploading) const LinearProgressIndicator(),
                 Expanded(
-                  child: _currentChatId == null
+                  child: _canonicalChatId.isEmpty
                       ? const Center(
                           child: Text(
                             'Start a conversation',
@@ -1749,17 +2015,24 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                           ),
                         )
                       : StreamBuilder<List<MessageModel>>(
-                          stream: chatService.getMessages(_currentChatId!),
+                          stream: chatService.getMessages(_canonicalChatId),
                           builder: (context, snapshot) {
                             if (!snapshot.hasData)
                               return const Center(
                                 child: CircularProgressIndicator(),
                               );
 
-                            final remoteMessages = snapshot.data!;
+                            final remoteMessages = snapshot.data!
+                                .where(
+                                  (m) =>
+                                      m.chatId == null ||
+                                      m.chatId == _canonicalChatId,
+                                )
+                                .toList();
 
                             // 1. Deduplication: Find clientCreatedAts of remote messages
                             final remoteClientCreatedAts = remoteMessages
+                                .where((m) => m.senderId == currentUser?.uid)
                                 .map((m) => m.clientCreatedAt)
                                 .where((c) => c != null)
                                 .toSet();
@@ -1775,6 +2048,11 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
 
                             // Filter local pending messages that are not yet present in the remote stream
                             final uniquePending = _pendingMessages
+                                .where(
+                                  (pm) =>
+                                      pm.chatId == null ||
+                                      pm.chatId == _canonicalChatId,
+                                )
                                 .where(
                                   (pm) =>
                                       pm.clientCreatedAt == null ||
@@ -1806,43 +2084,23 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                               );
                             _updateSearchResults(visibleMessages);
 
-                            // 3. Trace Performance: Log Step 5 (Local UI Sync Latency)
-                            for (var msg in visibleMessages) {
-                              if (msg.senderId == currentUser?.uid &&
-                                  msg.clientCreatedAt != null) {
-                                final key = msg.clientCreatedAt.toString();
-                                if (_sendStartTime.containsKey(key)) {
-                                  final startTime = _sendStartTime[key]!;
-                                  final receiveTime = DateTime.now();
-                                  final duration = receiveTime.difference(
-                                    startTime,
-                                  );
-                                  debugPrint(
-                                    "[PERF_PROFILE] Step 5: Local UI Sync Completed for message: '${msg.body}'",
-                                  );
-                                  debugPrint(
-                                    "[PERF_PROFILE] Total Latency (Click to Synced UI): ${duration.inMilliseconds} ms",
-                                  );
-                                  _sendStartTime.remove(
-                                    key,
-                                  ); // Log exactly once
-                                }
-                              }
-                            }
+                            // Auto-mark as read when new messages arrive without duplicate triggering
+                            final unreadPeerMessages = visibleMessages
+                                .where(
+                                  (m) =>
+                                      m.senderId != currentUser?.uid &&
+                                      !m.seenBy.contains(currentUser?.uid) &&
+                                      !_markedAsReadMessageIds.contains(m.id),
+                                )
+                                .toList();
 
-                            // Auto-mark as read when new messages arrive and the last one is not seen
-                            if (visibleMessages.isNotEmpty) {
-                              final lastMessage = visibleMessages
-                                  .first; // reverse: true, so index 0 is newest
-                              final uid = currentUser?.uid;
-                              if (lastMessage.senderId != uid &&
-                                  !lastMessage.seenBy.contains(uid)) {
-                                WidgetsBinding.instance.addPostFrameCallback((
-                                  _,
-                                ) {
-                                  _markRead();
-                                });
+                            if (unreadPeerMessages.isNotEmpty) {
+                              for (final m in unreadPeerMessages) {
+                                _markedAsReadMessageIds.add(m.id);
                               }
+                              WidgetsBinding.instance.addPostFrameCallback((_) {
+                                _markRead(unreadMessages: unreadPeerMessages);
+                              });
                             }
 
                             return ListView.builder(
@@ -2050,9 +2308,6 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
     final isFailed = localStatus == 'failed';
     final isSending = isTemp || !message.sent || localStatus == 'sending';
 
-    // UPDATED: WhatsApp style tick logic matching production schema
-    bool isSeen = message.seenBy.isNotEmpty || message.readBy.isNotEmpty;
-    bool isDelivered = message.deliveredTo.isNotEmpty;
     final isSelected = _selectedMessageIds.contains(message.id);
     final isCurrentSearch = _isCurrentSearchResult(message);
 
@@ -2074,7 +2329,9 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                 maxWidth: MediaQuery.of(context).size.width * 0.75,
               ),
               decoration: BoxDecoration(
-                color: isMe ? AppTheme.bubbleSent(context) : AppTheme.bubbleReceived(context),
+                color: isMe
+                    ? AppTheme.bubbleSent(context)
+                    : AppTheme.bubbleReceived(context),
                 border: Border.all(
                   color: isSelected
                       ? (isMe ? Colors.white : Theme.of(context).primaryColor)
@@ -2090,10 +2347,12 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                 boxShadow: (Theme.of(context).brightness == Brightness.dark)
                     ? const [
                         BoxShadow(
-                          color: Color(0x0A00C8FF), // Very soft ambient aqua shadow
+                          color: Color(
+                            0x0A00C8FF,
+                          ), // Very soft ambient aqua shadow
                           blurRadius: 8,
                           offset: Offset(0, 2),
-                        )
+                        ),
                       ]
                     : null,
               ),
@@ -2104,7 +2363,8 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                 children: [
                   if (!isMe &&
                       _currentChatId != null &&
-                      _currentChatId!.startsWith('group_'))
+                      (widget.otherParticipant.uid.startsWith('group_') ||
+                          _currentChatId!.startsWith('group_')))
                     Padding(
                       padding: const EdgeInsets.only(bottom: 4),
                       child: Text(
@@ -2237,7 +2497,10 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        DateFormat('HH:mm').format(message.createdAt),
+                        (message.editedAt == null || message.isDeleted
+                                ? ''
+                                : 'Edited · ') +
+                            DateFormat('HH:mm').format(message.createdAt),
                         style: TextStyle(
                           fontSize: 10,
                           color: isMe
@@ -2439,20 +2702,22 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                       border: Border.all(
                         color: _messageFocusNode.hasFocus
                             ? (Theme.of(context).brightness == Brightness.dark
-                                ? const Color(0xFF00C8FF)
-                                : kPrimaryColor)
+                                  ? const Color(0xFF00C8FF)
+                                  : kPrimaryColor)
                             : Colors.transparent,
                         width: 1.5,
                       ),
                       boxShadow: _messageFocusNode.hasFocus
                           ? [
                               BoxShadow(
-                                color: Theme.of(context).brightness == Brightness.dark
+                                color:
+                                    Theme.of(context).brightness ==
+                                        Brightness.dark
                                     ? const Color(0x2600C8FF)
                                     : kPrimaryColor.withOpacity(0.15),
                                 blurRadius: 8,
                                 spreadRadius: 1,
-                              )
+                              ),
                             ]
                           : [
                               BoxShadow(
@@ -2559,17 +2824,21 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                       color: _isRecording
                           ? Colors.red
                           : (_showSendButton
-                              ? null
-                              : (Theme.of(context).brightness == Brightness.dark
-                                  ? const Color(0xFF161B22)
-                                  : kPrimaryColor)),
-                      boxShadow: (Theme.of(context).brightness == Brightness.dark && !_isRecording && _showSendButton)
+                                ? null
+                                : (Theme.of(context).brightness ==
+                                          Brightness.dark
+                                      ? const Color(0xFF161B22)
+                                      : kPrimaryColor)),
+                      boxShadow:
+                          (Theme.of(context).brightness == Brightness.dark &&
+                              !_isRecording &&
+                              _showSendButton)
                           ? const [
                               BoxShadow(
                                 color: Color(0x3300C8FF),
                                 blurRadius: 8,
                                 offset: Offset(0, 2),
-                              )
+                              ),
                             ]
                           : null,
                     ),
@@ -2593,7 +2862,9 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
 
   void _showAttachmentOptions() {
     final isGroup =
-        _currentChatId != null && _currentChatId!.startsWith('group_');
+        _currentChatId != null &&
+        (widget.otherParticipant.uid.startsWith('group_') ||
+            _currentChatId!.startsWith('group_'));
 
     showModalBottomSheet(
       context: context,
@@ -2671,6 +2942,7 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
       final authProvider = Provider.of<AuthProvider>(context, listen: false);
       final currentUid = authProvider.appUser?.uid ?? '';
 
+      _applyResponses(votes, options, message);
       int totalVotes = 0;
       for (final option in options) {
         final optVotes = List<String>.from(votes[option] ?? []);
@@ -2713,27 +2985,7 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                 padding: const EdgeInsets.only(bottom: 6.0),
                 child: GestureDetector(
                   onTap: () {
-                    if (hasVoted) {
-                      optVotes.remove(currentUid);
-                    } else {
-                      for (final opt in options) {
-                        final list = List<String>.from(votes[opt] ?? []);
-                        list.remove(currentUid);
-                        votes[opt] = list;
-                      }
-                      optVotes.add(currentUid);
-                    }
-                    votes[option] = optVotes;
-                    final updatedUrl = jsonEncode({
-                      'options': options,
-                      'votes': votes,
-                    });
-                    FirebaseFirestore.instance
-                        .collection('chats')
-                        .doc(_currentChatId)
-                        .collection('messages')
-                        .doc(message.id)
-                        .update({'mediaUrl': updatedUrl});
+                    _respond(message, currentUid, hasVoted ? '' : option);
                   },
                   child: Container(
                     padding: const EdgeInsets.symmetric(
@@ -2814,6 +3066,7 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
       final authProvider = Provider.of<AuthProvider>(context, listen: false);
       final currentUid = authProvider.appUser?.uid ?? '';
 
+      _applyResponses(rsvp, const ['yes', 'no', 'maybe'], message);
       final List<String> yesList = List<String>.from(rsvp['yes'] ?? []);
       final List<String> noList = List<String>.from(rsvp['no'] ?? []);
       final List<String> maybeList = List<String>.from(rsvp['maybe'] ?? []);
@@ -2839,29 +3092,7 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
                 ),
               ),
               onPressed: () {
-                yesList.remove(currentUid);
-                noList.remove(currentUid);
-                maybeList.remove(currentUid);
-                if (!selected) {
-                  if (type == 'yes') yesList.add(currentUid);
-                  if (type == 'no') noList.add(currentUid);
-                  if (type == 'maybe') maybeList.add(currentUid);
-                }
-                rsvp['yes'] = yesList;
-                rsvp['no'] = noList;
-                rsvp['maybe'] = maybeList;
-                final updatedUrl = jsonEncode({
-                  'date': date,
-                  'time': time,
-                  'description': description,
-                  'rsvp': rsvp,
-                });
-                FirebaseFirestore.instance
-                    .collection('chats')
-                    .doc(_currentChatId)
-                    .collection('messages')
-                    .doc(message.id)
-                    .update({'mediaUrl': updatedUrl});
+                _respond(message, currentUid, selected ? '' : type);
               },
               child: Text(
                 '$label (${list.length})',
@@ -3145,6 +3376,27 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
         );
       },
     );
+  }
+
+  void _applyResponses(Map<String,dynamic> legacy, List<String> options, MessageModel message) {
+    for (final option in options) {
+      final users = Set<String>.from(legacy[option] ?? []);
+      for (final choice in message.responses.entries) {
+        users.remove(choice.key);
+        if (choice.value == option) users.add(choice.key);
+      }
+      legacy[option] = users.toList();
+    }
+  }
+
+  Future<void> _respond(MessageModel message, String uid, String choice) async {
+    if (_currentChatId == null || uid.isEmpty) return;
+    try {
+      await FirebaseFirestore.instance.collection('chats').doc(_currentChatId)
+        .collection('messages').doc(message.id).update({FieldPath(['responses', uid]): choice});
+    } catch (_) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Could not save your response.')));
+    }
   }
 
   void _showPollCreationSheet() {
@@ -3464,211 +3716,6 @@ class _ChatDetailScreenState extends State<ChatDetailScreen> {
             ],
           ),
         ),
-      ),
-    );
-  }
-
-  void _showGroupCallSimulation(bool isVideo, String groupTitle) {
-    bool isMuted = false;
-    bool isCameraOff = false;
-
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setModalState) {
-          return Dialog(
-            backgroundColor: Colors.grey[950],
-            insetPadding: EdgeInsets.zero,
-            child: Container(
-              width: double.infinity,
-              height: double.infinity,
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                children: [
-                  const SizedBox(height: 40),
-                  Text(
-                    isVideo ? 'Group Video Call' : 'Group Voice Call',
-                    style: const TextStyle(
-                      color: Colors.green,
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  const SizedBox(height: 5),
-                  Text(
-                    groupTitle,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 24,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  StreamBuilder<int>(
-                    stream: Stream.periodic(
-                      const Duration(seconds: 1),
-                      (count) => count + 1,
-                    ),
-                    builder: (context, snap) {
-                      final count = snap.data ?? 0;
-                      final min = (count ~/ 60).toString().padLeft(2, '0');
-                      final sec = (count % 60).toString().padLeft(2, '0');
-                      return Text(
-                        '$min:$sec',
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 16,
-                        ),
-                      );
-                    },
-                  ),
-                  const SizedBox(height: 30),
-                  Expanded(
-                    child: GridView.count(
-                      crossAxisCount: 2,
-                      crossAxisSpacing: 15,
-                      mainAxisSpacing: 15,
-                      children: List.generate(4, (index) {
-                        List<String> simNames = [
-                          'Abhishek Kumar',
-                          'Story adda',
-                          'Akash Bhardwaj',
-                          'You',
-                        ];
-                        return Container(
-                          decoration: BoxDecoration(
-                            color: Colors.grey[900],
-                            borderRadius: BorderRadius.circular(15),
-                            border: Border.all(
-                              color: index == 3
-                                  ? kPrimaryColor
-                                  : Colors.transparent,
-                              width: 2,
-                            ),
-                          ),
-                          child: Stack(
-                            children: [
-                              Center(
-                                child: Column(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    CircleAvatar(
-                                      radius: 35,
-                                      backgroundColor: kPrimaryColor
-                                          .withOpacity(0.2),
-                                      child: Text(
-                                        simNames[index][0],
-                                        style: const TextStyle(
-                                          fontSize: 24,
-                                          color: Colors.white,
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(height: 10),
-                                    Text(
-                                      simNames[index],
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 5),
-                                    Text(
-                                      index == 3
-                                          ? (isMuted ? 'Muted' : 'Speaking...')
-                                          : 'Speaking...',
-                                      style: TextStyle(
-                                        color: (index == 3 && isMuted)
-                                            ? Colors.orange
-                                            : Colors.green,
-                                        fontSize: 11,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              if (isVideo && index != 3)
-                                Positioned(
-                                  bottom: 8,
-                                  right: 8,
-                                  child: Container(
-                                    padding: const EdgeInsets.all(4),
-                                    decoration: const BoxDecoration(
-                                      color: Colors.black54,
-                                      shape: BoxShape.circle,
-                                    ),
-                                    child: const Icon(
-                                      Icons.videocam,
-                                      size: 14,
-                                      color: Colors.white,
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          ),
-                        );
-                      }),
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                    children: [
-                      CircleAvatar(
-                        radius: 26,
-                        backgroundColor: isMuted
-                            ? Colors.white
-                            : Colors.grey[850],
-                        child: IconButton(
-                          icon: Icon(
-                            isMuted ? Icons.mic_off : Icons.mic,
-                            color: isMuted ? Colors.black : Colors.white,
-                          ),
-                          onPressed: () {
-                            setModalState(() {
-                              isMuted = !isMuted;
-                            });
-                          },
-                        ),
-                      ),
-                      CircleAvatar(
-                        radius: 30,
-                        backgroundColor: Colors.red,
-                        child: IconButton(
-                          icon: const Icon(
-                            Icons.call_end,
-                            color: Colors.white,
-                            size: 28,
-                          ),
-                          onPressed: () => Navigator.pop(context),
-                        ),
-                      ),
-                      CircleAvatar(
-                        radius: 26,
-                        backgroundColor: isCameraOff
-                            ? Colors.white
-                            : Colors.grey[850],
-                        child: IconButton(
-                          icon: Icon(
-                            isCameraOff ? Icons.videocam_off : Icons.videocam,
-                            color: isCameraOff ? Colors.black : Colors.white,
-                          ),
-                          onPressed: () {
-                            setModalState(() {
-                              isCameraOff = !isCameraOff;
-                            });
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 40),
-                ],
-              ),
-            ),
-          );
-        },
       ),
     );
   }

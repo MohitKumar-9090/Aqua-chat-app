@@ -40,8 +40,10 @@ class ThemeScreen extends StatelessWidget {
       ),
       body: Padding(
         padding: const EdgeInsets.all(kDefaultPadding),
-        child: Column(
+        child: ListView(
           children: [
+            _buildThemeOption(context, 'Use device theme', 'system', Icons.settings_brightness_outlined, currentTheme, user),
+            const SizedBox(height: 20),
             _buildThemeOption(
               context,
               'Light Mode',
@@ -82,24 +84,7 @@ class ThemeScreen extends StatelessWidget {
     return GestureDetector(
       onTap: () async {
         if (user != null && currentTheme != value) {
-          final updatedUser = AppUser(
-            uid: user.uid,
-            email: user.email,
-            displayName: user.displayName,
-            username: user.username,
-            bio: user.bio,
-            photoUrl: user.photoUrl,
-            isOnline: user.isOnline,
-            lastSeen: user.lastSeen,
-            createdAt: user.createdAt,
-            friendIds: user.friendIds,
-            themeMode: value,
-            blockedUsers: user.blockedUsers,
-            blockedBy: user.blockedBy,
-            statusPrivacy: user.statusPrivacy,
-            statusPrivacyAllowedUids: user.statusPrivacyAllowedUids,
-          );
-          await firestoreService.saveUserData(updatedUser);
+          await firestoreService.setTheme(user.uid, value);
         }
       },
       child: Container(

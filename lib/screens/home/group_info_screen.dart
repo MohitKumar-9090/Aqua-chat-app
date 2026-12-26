@@ -1,4 +1,6 @@
-import 'dart:convert';
+import 'package:qr/qr.dart';
+import 'package:firebase_auth/firebase_auth.dart' show FirebaseAuth;
+import 'saved_messages_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -9,7 +11,6 @@ import '../../utils/constants.dart';
 import '../../utils/theme.dart';
 import '../../utils/logger.dart';
 import '../../widgets/user_avatar.dart';
-import '../../widgets/custom_button.dart';
 import '../../providers/auth_provider.dart';
 import '../../services/firestore_service.dart';
 import '../../services/chat_service.dart';
@@ -57,7 +58,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
         await FirebaseFirestore.instance
             .collection('chats')
             .doc(widget.chatId)
-            .update({'groupIcon': url});
+            .update({'avatarUrl': url, 'groupIcon': url});
         AppLogger.debug("[GroupInfoScreen] Group icon updated successfully");
       }
     } catch (e) {
@@ -107,7 +108,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
               await FirebaseFirestore.instance
                   .collection('chats')
                   .doc(widget.chatId)
-                  .update({'title': name, 'description': desc});
+                  .update({'name': name, 'title': name, 'description': desc});
             },
             child: const Text('Save'),
           ),
@@ -131,7 +132,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
     await FirebaseFirestore.instance
         .collection('chats')
         .doc(widget.chatId)
-        .update({'admins': admins});
+        .update({'adminIds': admins, 'admins': admins});
   }
 
   Future<void> _removeMember(ChatModel chat, String userUid) async {
@@ -147,6 +148,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
         .update({
           'participantIds': participants,
           'participants': participants,
+          'adminIds': admins,
           'admins': admins,
         });
   }
@@ -188,7 +190,9 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
             ),
             decoration: BoxDecoration(
               color: Theme.of(context).colorScheme.surface,
-              borderRadius: const BorderRadius.vertical(top: Radius.circular(30)),
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(30),
+              ),
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -291,236 +295,60 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
     );
   }
 
-  void _showInviteLinkAndQRCode(ChatModel chat) {
-    final inviteLink = 'chat.aquachat.com/join/${chat.id}';
-    showDialog(
+  Future<void> _showInviteLinkAndQRCode(ChatModel chat) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+    final invite = FirebaseFirestore.instance.collection('groupInvites').doc();
+    try {
+      await invite.set({
+        'chatId': chat.id,
+        'name': chat.title,
+        'createdBy': uid,
+        'expiresAt': Timestamp.fromDate(
+          DateTime.now().add(const Duration(hours: 24)),
+        ),
+      });
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not create the invitation.')),
+        );
+      return;
+    }
+    if (!mounted) return;
+    final url = 'https://aqua-chat-client.vercel.app/#join=${invite.id}';
+    await showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Group Invite Link & QR Code'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Colors.grey[100],
-                borderRadius: BorderRadius.circular(10),
+      builder: (ctx) => AlertDialog(
+        title: const Text('Invite to group'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              CustomPaint(
+                size: const Size.square(210),
+                painter: _InviteQr(url),
               ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      inviteLink,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(
-                      Icons.copy,
-                      size: 20,
-                      color: kPrimaryColor,
-                    ),
-                    onPressed: () {
-                      Clipboard.setData(ClipboardData(text: inviteLink));
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('Invite link copied to clipboard'),
-                        ),
-                      );
-                    },
-                  ),
-                ],
+              const SizedBox(height: 12),
+              const Text(
+                'Anyone with this link can join in the next 24 hours and read group history.',
               ),
-            ),
-            const SizedBox(height: 20),
-            // Elegant QR Code representation with custom scan aesthetics
-            Container(
-              width: 180,
-              height: 180,
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(15),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withOpacity(0.05),
-                    blurRadius: 10,
-                  ),
-                ],
-              ),
-              padding: const EdgeInsets.all(12),
-              child: Stack(
-                alignment: Alignment.center,
-                children: [
-                  // Stylized QR grids
-                  CustomPaint(
-                    size: const Size(150, 150),
-                    painter: QRCodePainter(),
-                  ),
-                  // Overlay scanning visual line
-                  TweenAnimationBuilder<double>(
-                    tween: Tween<double>(begin: -70.0, end: 70.0),
-                    duration: const Duration(seconds: 2),
-                    curve: Curves.easeInOut,
-                    builder: (context, value, child) {
-                      return Transform.translate(
-                        offset: Offset(0, value),
-                        child: Container(
-                          width: 140,
-                          height: 3,
-                          color: kPrimaryColor,
-                        ),
-                      );
-                    },
-                    onEnd: () {}, // Handled by standard loop or repeat
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
-            const Text(
-              'Scan this QR code to join group directly.',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 12, color: kTextSecondaryColor),
-            ),
-          ],
+              const SizedBox(height: 12),
+              SelectableText(url, style: const TextStyle(fontSize: 13)),
+            ],
+          ),
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(ctx),
             child: const Text('Close'),
           ),
-        ],
-      ),
-    );
-  }
-
-  void _showDisappearingMessagesSheet(ChatModel chat) {
-    int? currentDuration = chat.disappearingDuration;
-    showModalBottomSheet(
-      context: context,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(25)),
-      ),
-      builder: (context) => Container(
-        padding: const EdgeInsets.all(kDefaultPadding),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Disappearing Messages',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 10),
-            const Text(
-              'For more privacy and storage, new messages will disappear from this chat for everyone after the selected duration.',
-              style: TextStyle(fontSize: 12, color: kTextSecondaryColor),
-            ),
-            const SizedBox(height: 15),
-            ListTile(
-              title: const Text('Off'),
-              trailing: currentDuration == null
-                  ? const Icon(Icons.check, color: kPrimaryColor)
-                  : null,
-              onTap: () async {
-                Navigator.pop(context);
-                await FirebaseFirestore.instance
-                    .collection('chats')
-                    .doc(widget.chatId)
-                    .update({'disappearingDuration': null});
-              },
-            ),
-            ListTile(
-              title: const Text('24 Hours'),
-              trailing: currentDuration == 86400
-                  ? const Icon(Icons.check, color: kPrimaryColor)
-                  : null,
-              onTap: () async {
-                Navigator.pop(context);
-                await FirebaseFirestore.instance
-                    .collection('chats')
-                    .doc(widget.chatId)
-                    .update({'disappearingDuration': 86400});
-              },
-            ),
-            ListTile(
-              title: const Text('7 Days'),
-              trailing: currentDuration == 604800
-                  ? const Icon(Icons.check, color: kPrimaryColor)
-                  : null,
-              onTap: () async {
-                Navigator.pop(context);
-                await FirebaseFirestore.instance
-                    .collection('chats')
-                    .doc(widget.chatId)
-                    .update({'disappearingDuration': 604800});
-              },
-            ),
-            ListTile(
-              title: const Text('90 Days'),
-              trailing: currentDuration == 7776000
-                  ? const Icon(Icons.check, color: kPrimaryColor)
-                  : null,
-              onTap: () async {
-                Navigator.pop(context);
-                await FirebaseFirestore.instance
-                    .collection('chats')
-                    .doc(widget.chatId)
-                    .update({'disappearingDuration': 7776000});
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _showChatLockVerification(ChatModel chat) {
-    bool isLocked = false;
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Chat Lock Settings'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(Icons.lock_outline, size: 50, color: kPrimaryColor),
-            const SizedBox(height: 15),
-            const Text(
-              'Lock and hide this group chat on this device. You will use fingerprint or face ID to open it.',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 13),
-            ),
-            const SizedBox(height: 20),
-            SwitchListTile(
-              title: const Text(
-                'Lock this Chat',
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
-              value: isLocked,
-              onChanged: (val) {
-                Navigator.pop(context);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(
-                      val
-                          ? 'Group Chat locked successfully!'
-                          : 'Group Chat unlocked!',
-                    ),
-                  ),
-                );
-              },
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Close'),
+          FilledButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: url));
+              if (ctx.mounted) Navigator.pop(ctx);
+            },
+            child: const Text('Copy link'),
           ),
         ],
       ),
@@ -613,7 +441,11 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                   Navigator.pushReplacement(
                     context,
                     MaterialPageRoute(
+                      settings: RouteSettings(
+                        name: 'chat_detail_$directChatId',
+                      ),
                       builder: (_) => ChatDetailScreen(
+                        key: ValueKey('chat_${directChatId}_${member.uid}'),
                         chatId: directChatId,
                         otherParticipant: member,
                       ),
@@ -651,8 +483,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
         final chatModel = ChatModel.fromMap(chatData, chatSnapshot.data!.id);
 
         final title = chatModel.title;
-        final description =
-            chatModel.description ?? 'Only study discussion allowed.';
+        final description = chatModel.description ?? 'No group description';
         final iconUrl = chatModel.groupIcon;
         final isSelfAdmin = chatModel.admins.contains(currentUid);
 
@@ -701,11 +532,11 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                                     radius: 50,
                                     backgroundColor:
                                         Theme.of(context).brightness ==
-                                                Brightness.dark
-                                            ? const Color(0xFF161B22)
-                                            : Colors.grey[200],
+                                            Brightness.dark
+                                        ? const Color(0xFF161B22)
+                                        : Colors.grey[200],
                                     child: const CircularProgressIndicator(),
-                                  )
+                                  ),
                                 ]
                               : [
                                   UserAvatar(
@@ -713,21 +544,21 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                                     imageUrl: iconUrl,
                                     name: chatModel.title,
                                   ),
-                            if (isSelfAdmin)
-                              const Positioned(
-                                bottom: 0,
-                                right: 0,
-                                child: CircleAvatar(
-                                  radius: 16,
-                                  backgroundColor: kPrimaryColor,
-                                  child: Icon(
-                                    Icons.camera_alt,
-                                    size: 14,
-                                    color: Colors.white,
-                                  ),
-                                ),
-                              ),
-                          ],
+                                  if (isSelfAdmin)
+                                    const Positioned(
+                                      bottom: 0,
+                                      right: 0,
+                                      child: CircleAvatar(
+                                        radius: 16,
+                                        backgroundColor: kPrimaryColor,
+                                        child: Icon(
+                                          Icons.camera_alt,
+                                          size: 14,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                ],
                         ),
                       ),
                       const SizedBox(height: 15),
@@ -764,7 +595,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                 ),
                 const SizedBox(height: 15),
 
-                // Stars, Media, Disappearing, Lock Group Card
+                // Group history
                 Container(
                   color: Theme.of(context).colorScheme.surface,
                   child: Column(
@@ -776,7 +607,13 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                         ),
                         title: const Text('Starred Messages'),
                         trailing: const Icon(Icons.chevron_right),
-                        onTap: () {},
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) =>
+                                SavedMessagesScreen(chatId: widget.chatId),
+                          ),
+                        ),
                       ),
                       const Divider(height: 1, indent: 60),
                       ListTile(
@@ -786,32 +623,15 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                         ),
                         title: const Text('Media, Links, and Docs'),
                         trailing: const Icon(Icons.chevron_right),
-                        onTap: () {},
-                      ),
-                      const Divider(height: 1, indent: 60),
-                      ListTile(
-                        leading: const Icon(
-                          Icons.history_toggle_off,
-                          color: Colors.deepPurple,
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => SavedMessagesScreen(
+                              chatId: widget.chatId,
+                              media: true,
+                            ),
+                          ),
                         ),
-                        title: const Text('Disappearing Messages'),
-                        subtitle: Text(
-                          chatModel.disappearingDuration == null
-                              ? 'Off'
-                              : '${chatModel.disappearingDuration! ~/ 86400} days',
-                        ),
-                        trailing: const Icon(Icons.chevron_right),
-                        onTap: () => _showDisappearingMessagesSheet(chatModel),
-                      ),
-                      const Divider(height: 1, indent: 60),
-                      ListTile(
-                        leading: const Icon(
-                          Icons.chat_bubble_outline_outlined,
-                          color: Colors.teal,
-                        ),
-                        title: const Text('Chat Lock Settings'),
-                        trailing: const Icon(Icons.chevron_right),
-                        onTap: () => _showChatLockVerification(chatModel),
                       ),
                     ],
                   ),
@@ -919,20 +739,21 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                   color: Theme.of(context).colorScheme.surface,
                   child: Column(
                     children: [
-                      ListTile(
-                        leading: const CircleAvatar(
-                          backgroundColor: kPrimaryColor,
-                          child: Icon(Icons.link, color: Colors.white),
-                        ),
-                        title: const Text(
-                          'Invite via Link / QR Code',
-                          style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            color: kPrimaryColor,
+                      if (isSelfAdmin)
+                        ListTile(
+                          leading: const CircleAvatar(
+                            backgroundColor: kPrimaryColor,
+                            child: Icon(Icons.link, color: Colors.white),
                           ),
+                          title: const Text(
+                            'Invite via Link / QR Code',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              color: kPrimaryColor,
+                            ),
+                          ),
+                          onTap: () => _showInviteLinkAndQRCode(chatModel),
                         ),
-                        onTap: () => _showInviteLinkAndQRCode(chatModel),
-                      ),
                       const Divider(height: 1, indent: 60),
                       StreamBuilder<List<AppUser>>(
                         stream: firestoreService.getConnections(
@@ -1077,18 +898,23 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                       style: TextStyle(
                         fontWeight: FontWeight.bold,
                         color: chatModel.participantIds.contains(currentUid)
-                          ? kErrorColor
-                          : kPrimaryColor,
+                            ? kErrorColor
+                            : kPrimaryColor,
                       ),
                     ),
                     onTap: () async {
-                      final chatService = Provider.of<ChatService>(context, listen: false);
+                      final chatService = Provider.of<ChatService>(
+                        context,
+                        listen: false,
+                      );
                       if (chatModel.participantIds.contains(currentUid)) {
                         showDialog(
                           context: context,
                           builder: (context) => AlertDialog(
                             title: const Text('Exit Group?'),
-                            content: const Text('Are you sure you want to leave this group chat?'),
+                            content: const Text(
+                              'Are you sure you want to leave this group chat?',
+                            ),
                             actions: [
                               TextButton(
                                 onPressed: () => Navigator.pop(context),
@@ -1097,19 +923,28 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                               TextButton(
                                 onPressed: () async {
                                   Navigator.pop(context);
-                                  await chatService.leaveGroupChat(widget.chatId, currentUid);
+                                  await chatService.leaveGroupChat(
+                                    widget.chatId,
+                                    currentUid,
+                                  );
                                   if (mounted) {
                                     Navigator.pop(context);
                                     Navigator.pop(context);
                                   }
                                 },
-                                child: const Text('Exit', style: TextStyle(color: kErrorColor)),
+                                child: const Text(
+                                  'Exit',
+                                  style: TextStyle(color: kErrorColor),
+                                ),
                               ),
                             ],
                           ),
                         );
                       } else {
-                        await chatService.joinGroupChat(widget.chatId, currentUid);
+                        await chatService.joinGroupChat(
+                          widget.chatId,
+                          currentUid,
+                        );
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(content: Text('Joined Group Chat!')),
                         );
@@ -1127,54 +962,32 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
   }
 }
 
-// Custom painter to render simulated QR Code visuals beautifully
-class QRCodePainter extends CustomPainter {
+class _InviteQr extends CustomPainter {
+  final String value;
+  _InviteQr(this.value);
+
   @override
   void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = Colors.black87
-      ..style = PaintingStyle.fill;
-
-    // Outer boxes (QR anchors)
-    void drawAnchor(double x, double y) {
-      canvas.drawRect(Rect.fromLTWH(x, y, 35, 35), paint);
-      canvas.drawRect(
-        Rect.fromLTWH(x + 6, y + 6, 23, 23),
-        Paint()..color = Colors.white,
-      );
-      canvas.drawRect(Rect.fromLTWH(x + 11, y + 11, 13, 13), paint);
-    }
-
-    drawAnchor(0, 0); // Top-left
-    drawAnchor(size.width - 35, 0); // Top-right
-    drawAnchor(0, size.height - 35); // Bottom-left
-
-    // Decorative random QR bits/dots simulation
-    final r = Paint()
-      ..color = Colors.black87
-      ..style = PaintingStyle.fill;
-
-    // Bottom-right anchor simulation
-    canvas.drawRect(
-      Rect.fromLTWH(size.width - 25, size.height - 25, 10, 10),
-      r,
+    final code = QrImage(
+      QrCode.fromData(data: value, errorCorrectLevel: QrErrorCorrectLevel.M),
     );
-
-    // Random noise blocks for QR realism
-    canvas.drawRect(const Rect.fromLTWH(50, 10, 15, 8), r);
-    canvas.drawRect(const Rect.fromLTWH(70, 5, 8, 20), r);
-    canvas.drawRect(const Rect.fromLTWH(10, 50, 15, 15), r);
-    canvas.drawRect(const Rect.fromLTWH(50, 50, 20, 8), r);
-    canvas.drawRect(const Rect.fromLTWH(90, 50, 8, 25), r);
-    canvas.drawRect(const Rect.fromLTWH(55, 80, 25, 15), r);
-    canvas.drawRect(const Rect.fromLTWH(20, 95, 15, 8), r);
-    canvas.drawRect(const Rect.fromLTWH(100, 90, 20, 8), r);
-    canvas.drawRect(const Rect.fromLTWH(110, 110, 8, 30), r);
-    canvas.drawRect(const Rect.fromLTWH(60, 120, 30, 8), r);
-    canvas.drawRect(const Rect.fromLTWH(80, 135, 8, 15), r);
-    canvas.drawRect(const Rect.fromLTWH(30, 130, 20, 8), r);
+    final unit = size.shortestSide / (code.moduleCount + 8);
+    final paint = Paint()
+      ..isAntiAlias = false
+      ..color = Colors.white;
+    canvas.drawRect(Offset.zero & size, paint);
+    paint.color = Colors.black;
+    for (int y = 0; y < code.moduleCount; y++) {
+      for (int x = 0; x < code.moduleCount; x++) {
+        if (code.isDark(y, x))
+          canvas.drawRect(
+            Rect.fromLTWH((x + 4) * unit, (y + 4) * unit, unit, unit),
+            paint,
+          );
+      }
+    }
   }
 
   @override
-  bool shouldRepaint(CustomPainter oldDelegate) => false;
+  bool shouldRepaint(_InviteQr oldDelegate) => oldDelegate.value != value;
 }

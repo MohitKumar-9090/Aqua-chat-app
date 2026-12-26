@@ -200,9 +200,9 @@ class _StatusViewerScreenState extends State<StatusViewerScreen> {
                         ),
                       ),
                       if (uid != null &&
-                          uid!.trim() ==
+                          uid.trim() ==
                               widget.statuses[_currentIndex].userId.trim() &&
-                          uid!.trim().isNotEmpty)
+                          uid.trim().isNotEmpty)
                         IconButton(
                           icon: const Icon(
                             Icons.delete_outline,

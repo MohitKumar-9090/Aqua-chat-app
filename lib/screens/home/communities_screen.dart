@@ -293,10 +293,12 @@ class _CommunitiesScreenState extends State<CommunitiesScreen>
                     Navigator.push(
                       context,
                       MaterialPageRoute(
+                        settings: RouteSettings(name: 'chat_detail_${chat.id}'),
                         builder: (_) => ChatDetailScreen(
+                          key: ValueKey('chat_${chat.id}'),
                           chatId: chat.id,
                           otherParticipant: AppUser(
-                            uid: chat.id,
+                            uid: 'group_${chat.id}',
                             email: '',
                             displayName: chat.title,
                             photoUrl: comm['iconUrl'],
@@ -347,10 +349,12 @@ class _CommunitiesScreenState extends State<CommunitiesScreen>
                               Navigator.push(
                                 context,
                                 MaterialPageRoute(
+                                  settings: RouteSettings(name: 'chat_detail_${chat.id}'),
                                   builder: (_) => ChatDetailScreen(
+                                    key: ValueKey('chat_${chat.id}'),
                                     chatId: chat.id,
                                     otherParticipant: AppUser(
-                                      uid: chat.id,
+                                      uid: 'group_${chat.id}',
                                       email: '',
                                       displayName: chat.title,
                                       photoUrl: chat.groupIcon,

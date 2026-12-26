@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart' hide AuthProvider;
 import 'package:provider/provider.dart';
-import '../utils/constants.dart';
 import '../services/call_manager.dart';
 import '../utils/theme.dart';
 import '../utils/logger.dart';
@@ -41,14 +41,16 @@ class MainNavigationState extends State<MainNavigation>
   @override
   void initState() {
     super.initState();
+    final u = FirebaseAuth.instance.currentUser;
+    AppLogger.debug("[DIAG] [${DateTime.now().toIso8601String()}] HOME_SCREEN_OPENED | MainNavigation.initState | uid=${u?.uid} | providers=${u?.providerData.map((p) => p.providerId).toList()}");
     final platform = kIsWeb ? 'WEB' : 'NATIVE';
-    print("[STARTUP_TRACE_11] [$platform] MainNavigation initState() | adding WidgetsBindingObserver");
+    AppLogger.debug("[STARTUP_TRACE_11] [$platform] MainNavigation initState() | adding WidgetsBindingObserver");
     WidgetsBinding.instance.addObserver(this);
-    print("[STARTUP_TRACE_6] [$platform] MainNavigation initState() | triggering _updateStatus(true)");
+    AppLogger.debug("[STARTUP_TRACE_6] [$platform] MainNavigation initState() | triggering _updateStatus(true)");
     _updateStatus(true);
-    print("[STARTUP_TRACE_8] [$platform] MainNavigation initState() | triggering _listenForCalls()");
+    AppLogger.debug("[STARTUP_TRACE_8] [$platform] MainNavigation initState() | triggering _listenForCalls()");
     _listenForCalls();
-    print("[STARTUP_TRACE_10] [$platform] MainNavigation initState() | triggering _setupNotifications()");
+    AppLogger.debug("[STARTUP_TRACE_10] [$platform] MainNavigation initState() | triggering _setupNotifications()");
     _setupNotifications();
   }
 
@@ -124,7 +126,7 @@ class MainNavigationState extends State<MainNavigation>
     final callSnap = await callService.getCallData(callId);
     if (!callSnap.exists) {
       AppLogger.debug(
-        "[MainNavigation] Clearing stale /userIncoming/$uid/$callId — no active call at /calls/$callId",
+        "[MainNavigation] Clearing stale /userIncoming/$uid/$callId â€” no active call at /calls/$callId",
       );
       await (isNested ? ref.child(callId) : ref).remove();
       return;
@@ -133,12 +135,12 @@ class MainNavigationState extends State<MainNavigation>
     final callData = Map<String, dynamic>.from(callSnap.value as Map);
     if (callData['status'] != 'ringing') {
       AppLogger.debug(
-        "[MainNavigation] Clearing stale /userIncoming/$uid/$callId — call status is '${callData['status']}', not ringing",
+        "[MainNavigation] Clearing stale /userIncoming/$uid/$callId â€” call status is '${callData['status']}', not ringing",
       );
       await (isNested ? ref.child(callId) : ref).remove();
     } else {
       AppLogger.debug(
-        "[MainNavigation] /userIncoming/$uid/$callId has active ringing call — keeping it",
+        "[MainNavigation] /userIncoming/$uid/$callId has active ringing call â€” keeping it",
       );
     }
   }
@@ -157,7 +159,7 @@ class MainNavigationState extends State<MainNavigation>
         "[MainNavigation] Clearing stale incoming call data and subscribing to /userIncoming/$uid",
       );
 
-      debugPrint("[PERF_PROFILE] START: Call listener initialization");
+      AppLogger.debug("[PERF_PROFILE] START: Call listener initialization");
       final callListenerSw = Stopwatch()..start();
 
       // Clear stale data concurrently in background to prevent startup blocking
@@ -231,7 +233,7 @@ class MainNavigationState extends State<MainNavigation>
                   callId = activeEntry.key;
                   triggerData = activeEntry.value;
 
-                  final fromUid = triggerData?['from']?.toString() ??
+                  final fromUid = triggerData['from']?.toString() ??
                       data['callerId']?.toString() ??
                       data['from']?.toString();
 
@@ -268,7 +270,7 @@ class MainNavigationState extends State<MainNavigation>
                       if (callData['status'] == 'ringing') {
                         final callerId =
                             callData['from']?.toString() ??
-                            triggerData?['from']?.toString() ??
+                            triggerData['from']?.toString() ??
                             callData['callerId']?.toString();
                         if (callerId == null) {
                           AppLogger.error(
@@ -296,13 +298,13 @@ class MainNavigationState extends State<MainNavigation>
                           email: '',
                           displayName:
                               callData['callerName']?.toString() ??
-                              triggerData?['callerName']?.toString() ??
+                              triggerData['callerName']?.toString() ??
                               'User',
                         );
 
                         if (mounted) {
                           final offerData =
-                              callData['offer'] ?? triggerData?['offer'];
+                              callData['offer'] ?? triggerData['offer'];
                           AppLogger.debug(
                             "[MainNavigation] Launching CallScreen (isIncoming: true, caller: ${caller.displayName})",
                           );
@@ -352,8 +354,8 @@ class MainNavigationState extends State<MainNavigation>
           );
 
       callListenerSw.stop();
-      debugPrint("[PERF_PROFILE] END: Call listener initialization");
-      debugPrint(
+      AppLogger.debug("[PERF_PROFILE] END: Call listener initialization");
+      AppLogger.debug(
         "[PERF_PROFILE] Duration: ${callListenerSw.elapsedMilliseconds} ms",
       );
     } else {
@@ -366,7 +368,7 @@ class MainNavigationState extends State<MainNavigation>
   @override
   void dispose() {
     AppLogger.debug(
-      "[MainNavigation] dispose() — cancelling incoming call subscription and removing observer",
+      "[MainNavigation] dispose() â€” cancelling incoming call subscription and removing observer",
     );
     _incomingCallSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
@@ -375,10 +377,11 @@ class MainNavigationState extends State<MainNavigation>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    AppLogger.debug("[DIAG] [${DateTime.now().toIso8601String()}] APP_LIFECYCLE_CHANGED | at=MainNavigation | state=$state | currentUser=${FirebaseAuth.instance.currentUser?.uid}");
     final platform = kIsWeb ? 'WEB' : 'NATIVE';
-    print("[STARTUP_TRACE_11] [$platform] didChangeAppLifecycleState() fired | state=$state");
+    AppLogger.debug("[STARTUP_TRACE_11] [$platform] didChangeAppLifecycleState() fired | state=$state");
     AppLogger.debug(
-      "[MainNavigation] didChangeAppLifecycleState() fired — state: $state",
+      "[MainNavigation] didChangeAppLifecycleState() fired â€” state: $state",
     );
     if (state == AppLifecycleState.paused) {
       AppLogger.debug("[AppLifecycle] App paused");
@@ -407,7 +410,7 @@ class MainNavigationState extends State<MainNavigation>
   void _updateStatus(bool isOnline, {bool forceOnCall = false}) {
     final platform = kIsWeb ? 'WEB' : 'NATIVE';
     final user = Provider.of<AuthProvider>(context, listen: false).firebaseUser;
-    print("[STARTUP_TRACE_6] [$platform] _updateStatus() called | uid=${user?.uid} | isOnline=$isOnline | forceOnCall=$forceOnCall");
+    AppLogger.debug("[STARTUP_TRACE_6] [$platform] _updateStatus() called | uid=${user?.uid} | isOnline=$isOnline | forceOnCall=$forceOnCall");
     if (user != null) {
       AppLogger.debug(
         "[MainNavigation] _updateStatus() called for UID: ${user.uid} with isOnline: $isOnline, forceOnCall: $forceOnCall",
@@ -422,12 +425,12 @@ class MainNavigationState extends State<MainNavigation>
           isVideo: CallManager.instance.isVideo,
         );
       } else if (isOnline) {
-        debugPrint("[PERF_PROFILE] START: Presence initialization");
+        AppLogger.debug("[PERF_PROFILE] START: Presence initialization");
         final presenceSw = Stopwatch()..start();
         presenceService.configurePresence(user.uid).then((_) {
           presenceSw.stop();
-          debugPrint("[PERF_PROFILE] END: Presence initialization");
-          debugPrint(
+          AppLogger.debug("[PERF_PROFILE] END: Presence initialization");
+          AppLogger.debug(
             "[PERF_PROFILE] Duration: ${presenceSw.elapsedMilliseconds} ms",
           );
         });

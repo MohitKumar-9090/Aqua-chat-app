@@ -1,3 +1,4 @@
+import '../../services/ice_service.dart';
 import 'dart:async';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
@@ -74,34 +75,95 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
   bool _remoteAnswerApplied = false;
   bool _remoteDescriptionSet = false;
   final List<RTCIceCandidate> _pendingRemoteIceCandidates = [];
+  bool _isGenuinelyConnected = false;
+  double? _pipX;
+  double? _pipY;
 
   String get _platform => kIsWeb ? 'WEB' : 'NATIVE';
 
   void _resetControlsTimer() {
     _controlsTimer?.cancel();
-    if (!_controlsVisible) return;
+    // Voice calls NEVER hide controls
+    if (!widget.isVideo) {
+      if (!_controlsVisible && mounted) {
+        setState(() => _controlsVisible = true);
+      } else {
+        _controlsVisible = true;
+      }
+      return;
+    }
+    // Video calls only auto-hide when genuinely connected and controls are visible
+    if (!_controlsVisible || !_isGenuinelyConnected) return;
     _controlsTimer = Timer(const Duration(seconds: 5), () {
-      if (mounted) {
+      if (mounted && widget.isVideo && _isGenuinelyConnected) {
         setState(() => _controlsVisible = false);
       }
     });
   }
 
   void _onCallConnected() {
+    AppLogger.debug(
+      "[CallScreen] [callId: $_callId] _onCallConnected() invoked. "
+      "genuinelyConnected=$_isGenuinelyConnected, currentStatus=$_callStatus",
+    );
     _iceRecoveryAttempts = 0;
     _iceRecoveryTimer?.cancel();
-    CallManager.instance.updateCallStatus('connected');
-    _markPresenceOnCall();
-    CallDebugService.log('CALL_CONNECTED', data: {'callId': _callId});
-    if (CallManager.instance.callConnectedTime == null) {
-      CallManager.instance.callConnectedTime = DateTime.now();
-    }
-    if (_timerStarted) {
+
+    // Reconnection handling: if already genuinely connected and recovering from temporary disconnection
+    if (_isGenuinelyConnected && _callStatus == 'Reconnecting...') {
+      if (mounted) {
+        setState(() {
+          _callStatus = 'Connected';
+        });
+      }
       _resumeCallDurationTimer();
+      CallManager.instance.updateCallStatus('connected');
       return;
     }
-    _timerStarted = true;
-    _startCallDurationTimer();
+
+    // Duplicate guard: avoid re-initializing if already active and connected
+    if (_isGenuinelyConnected && _callStatus == 'Connected') {
+      return;
+    }
+
+    _isGenuinelyConnected = true;
+    _cancelCallTimeout();
+    _stopRingtone();
+
+    CallDebugService.log('CALL_CONNECTED', data: {'callId': _callId});
+    CallManager.instance.callConnectedTime ??= DateTime.now();
+    CallManager.instance.updateCallStatus('connected');
+
+    try {
+      final callService = Provider.of<CallService>(context, listen: false);
+      unawaited(callService.updateCallStatus(_callId, 'connected'));
+    } catch (e) {
+      AppLogger.warn("[CallScreen] Error updating call status in RTDB: $e");
+    }
+
+    _markPresenceOnCall();
+
+    if (mounted) {
+      setState(() {
+        _callStatus = 'Connected';
+        _isCallAccepted = true;
+      });
+    }
+
+    if (!_timerStarted) {
+      _timerStarted = true;
+      _startCallDurationTimer();
+    } else {
+      _resumeCallDurationTimer();
+    }
+
+    if (widget.isVideo) {
+      _isSpeakerOn = true;
+      Helper.setSpeakerphoneOn(true);
+      _resetControlsTimer();
+    } else {
+      _controlsVisible = true;
+    }
   }
 
   void _startCallDurationTimer() {
@@ -607,6 +669,7 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
       }
 
       setState(() {
+        _isGenuinelyConnected = true;
         _callStatus = 'Connected';
         _isCallAccepted = true;
         _timerStarted = true;
@@ -616,19 +679,7 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
     }
 
     final Map<String, dynamic> configuration = {
-      'iceServers': [
-        {'urls': 'stun:stun.l.google.com:19302'},
-        {'urls': 'stun:stun1.l.google.com:19302'},
-        {
-          'urls': [
-            'turn:openrelay.metered.ca:80',
-            'turn:openrelay.metered.ca:443',
-            'turn:openrelay.metered.ca:443?transport=tcp',
-          ],
-          'username': 'openrelayproject',
-          'credential': 'openrelayproject',
-        },
-      ],
+      'iceServers': await iceServers(),
       'iceCandidatePoolSize': 10,
       'sdpSemantics': 'unified-plan',
       'bundlePolicy': 'max-bundle',
@@ -715,7 +766,7 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
   void _setupPeerConnectionCallbacks() {
     _peerConnection!.onIceCandidate = (candidate) {
       AppLogger.debug("[DEBUG_LOG] ICE send: ${candidate.candidate}");
-      print("[WEBRTC_TRACE_10_14] [$_platform] ICE candidate generated | callId=$_callId | sdpMid=${candidate.sdpMid} | sdpMLineIndex=${candidate.sdpMLineIndex} | candidate=${candidate.candidate?.substring(0, (candidate.candidate?.length ?? 0) > 80 ? 80 : (candidate.candidate?.length ?? 0))}...");
+      AppLogger.debug("[WEBRTC_TRACE_10_14] [$_platform] ICE candidate generated | callId=$_callId | sdpMid=${candidate.sdpMid} | sdpMLineIndex=${candidate.sdpMLineIndex} | candidate=${candidate.candidate?.substring(0, (candidate.candidate?.length ?? 0) > 80 ? 80 : (candidate.candidate?.length ?? 0))}...");
       final candidatePayload = _iceCandidateToPayload(candidate);
       AppLogger.callTrace(
         'ICE_GENERATED',
@@ -747,10 +798,10 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
         callService
             .addIceCandidate(_callId, currentUser.uid, candidatePayload)
             .then((_) {
-              print("[WEBRTC_TRACE_11_15] [$_platform] ICE candidate uploaded to RTDB | callId=$_callId | path=/calls/$_callId/candidates/${currentUser.uid}");
+              AppLogger.debug("[WEBRTC_TRACE_11_15] [$_platform] ICE candidate uploaded to RTDB | callId=$_callId | path=/calls/$_callId/candidates/${currentUser.uid}");
             })
             .catchError((error) {
-              print("[WEBRTC_TRACE_11_15] [$_platform] ICE candidate upload FAILED | callId=$_callId | error=$error");
+              AppLogger.debug("[WEBRTC_TRACE_11_15] [$_platform] ICE candidate upload FAILED | callId=$_callId | error=$error");
               AppLogger.callTrace(
                 'ICE_FAILED',
                 input: candidatePayload,
@@ -793,12 +844,18 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
           track.enabled = true;
         });
         _logMediaState("onTrack");
+        if (!_isGenuinelyConnected) {
+          AppLogger.debug(
+            "[CallScreen] onTrack received active remote media tracks -> triggering _onCallConnected()",
+          );
+          _onCallConnected();
+        }
         if (mounted) setState(() {});
       }
     };
 
     _peerConnection!.onIceConnectionState = (state) {
-      print("[WEBRTC_TRACE_19] [$_platform] iceConnectionState=$state | callId=$_callId");
+      AppLogger.debug("[WEBRTC_TRACE_19] [$_platform] iceConnectionState=$state | callId=$_callId");
       AppLogger.debug("[CallScreen] [ICE_STATE_CHANGED] $state");
       AppLogger.callTrace(
         'ICE_CONNECTION_STATE_CHANGED',
@@ -827,7 +884,7 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
     };
 
     _peerConnection!.onSignalingState = (state) {
-      print("[WEBRTC_TRACE_20] [$_platform] signalingState=$state | callId=$_callId");
+      AppLogger.debug("[WEBRTC_TRACE_20] [$_platform] signalingState=$state | callId=$_callId");
       AppLogger.debug("[DEBUG_LOG] Signaling State: $state");
       AppLogger.callTrace(
         'SIGNALING_STATE_CHANGED',
@@ -836,7 +893,7 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
     };
 
     _peerConnection!.onConnectionState = (state) {
-      print("[WEBRTC_TRACE_18] [$_platform] connectionState=$state | callId=$_callId");
+      AppLogger.debug("[WEBRTC_TRACE_18] [$_platform] connectionState=$state | callId=$_callId");
       AppLogger.debug("[DEBUG_LOG] PeerConnection State: $state");
       AppLogger.debug("[CallScreen] [CONNECTION_STATE_CHANGED] $state");
       AppLogger.debug("[CallScreen] onConnectionState: $state");
@@ -848,16 +905,8 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
         setState(() {
           switch (state) {
             case RTCPeerConnectionState.RTCPeerConnectionStateConnected:
-              _callStatus = 'Connected';
-              _cancelCallTimeout();
               _onCallConnected();
-              _resetControlsTimer();
               _logMediaState("ConnectionConnected");
-              // Enable speakerphone by default for video calls on connection
-              if (widget.isVideo) {
-                _isSpeakerOn = true;
-                Helper.setSpeakerphoneOn(true);
-              }
               break;
             case RTCPeerConnectionState.RTCPeerConnectionStateDisconnected:
               _pauseCallDurationTimer();
@@ -1127,14 +1176,14 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
     );
     try {
       await _peerConnection!.addCandidate(candidate);
-      print("[WEBRTC_TRACE_13_17] [$_platform] addCandidate() SUCCEEDED | callId=$_callId | source=$source | sdpMid=${candidate.sdpMid} | sdpMLineIndex=${candidate.sdpMLineIndex} | iceConnectionState=${_peerConnection?.iceConnectionState}");
+      AppLogger.debug("[WEBRTC_TRACE_13_17] [$_platform] addCandidate() SUCCEEDED | callId=$_callId | source=$source | sdpMid=${candidate.sdpMid} | sdpMLineIndex=${candidate.sdpMLineIndex} | iceConnectionState=${_peerConnection?.iceConnectionState}");
       AppLogger.callTrace(
         'ICE_APPLIED',
         input: {'source': source, 'candidate': candidatePayload},
         output: _stateSnapshot(),
       );
     } catch (e, s) {
-      print("[WEBRTC_TRACE_13_17] [$_platform] addCandidate() FAILED | callId=$_callId | source=$source | sdpMid=${candidate.sdpMid} | error=$e");
+      AppLogger.debug("[WEBRTC_TRACE_13_17] [$_platform] addCandidate() FAILED | callId=$_callId | source=$source | sdpMid=${candidate.sdpMid} | error=$e");
       AppLogger.callTrace(
         'ICE_FAILED',
         input: {'source': source, 'candidate': candidatePayload},
@@ -1174,7 +1223,7 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
       'optional': [],
     };
     RTCSessionDescription offer = await _peerConnection!.createOffer(sdpConstraints);
-    print("[WEBRTC_TRACE_1] [$_platform] Offer created | callId=$_callId | type=${offer.type} | sdpLength=${offer.sdp?.length ?? 0}");
+    AppLogger.debug("[WEBRTC_TRACE_1] [$_platform] Offer created | callId=$_callId | type=${offer.type} | sdpLength=${offer.sdp?.length ?? 0}");
     AppLogger.debug("[DEBUG_LOG] createOffer() succeeded");
     AppLogger.debug(
       "[CallScreen] [callId: $_callId] [offer creation] WebRTC offer generated successfully.",
@@ -1193,12 +1242,12 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
         widget.isVideo,
         offer.toMap(),
       );
-      print("[WEBRTC_TRACE_2] [$_platform] Offer uploaded to RTDB | callId=$_callId | path=/calls/$_callId | offerKeys=${offer.toMap().keys.toList()}");
+      AppLogger.debug("[WEBRTC_TRACE_2] [$_platform] Offer uploaded to RTDB | callId=$_callId | path=/calls/$_callId | offerKeys=${offer.toMap().keys.toList()}");
       AppLogger.debug(
         "[CallScreen] [callId: $_callId] [write success] successfully registered outgoing call on RTDB paths",
       );
       await _peerConnection!.setLocalDescription(offer);
-      print("[WEBRTC_TRACE_2a] [$_platform] setLocalDescription(offer) succeeded | callId=$_callId | signalingState=${_peerConnection?.signalingState}");
+      AppLogger.debug("[WEBRTC_TRACE_2a] [$_platform] setLocalDescription(offer) succeeded | callId=$_callId | signalingState=${_peerConnection?.signalingState}");
       AppLogger.debug("[DEBUG_LOG] setLocalDescription() succeeded for Offer");
       AppLogger.debug(
         "[CallScreen] [callId: $_callId] [offer creation] Local description set.",
@@ -1247,13 +1296,19 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
                 "[CallScreen] [callId: $_callId] [read success] Call status: ${callData['status']}",
               );
 
+              if (callData['status'] == 'ringing' &&
+                  _callStatus == 'Calling...' &&
+                  mounted) {
+                setState(() => _callStatus = 'Ringing...');
+              }
+
               final answers = callData['answers'];
               final answerData =
                   callData['answer'] ??
                   (answers is Map
                       ? answers[widget.otherParticipant.uid]
                       : null);
-              print("[WEBRTC_TRACE_8] [$_platform] Call update received | callId=$_callId | status=${callData['status']} | hasAnswer=${callData['answer'] != null} | hasAnswers=${answers != null} | answerDataNull=${answerData == null} | remoteAnswerApplied=$_remoteAnswerApplied | answerDataType=${answerData?.runtimeType} | answerKeys=${answerData is Map ? answerData.keys.toList() : 'N/A'}");
+              AppLogger.debug("[WEBRTC_TRACE_8] [$_platform] Call update received | callId=$_callId | status=${callData['status']} | hasAnswer=${callData['answer'] != null} | hasAnswers=${answers != null} | answerDataNull=${answerData == null} | remoteAnswerApplied=$_remoteAnswerApplied | answerDataType=${answerData?.runtimeType} | answerKeys=${answerData is Map ? answerData.keys.toList() : 'N/A'}");
               if ((callData['status'] == 'accepted' ||
                       callData['status'] == 'active') &&
                   answerData != null &&
@@ -1266,7 +1321,7 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
                 _cancelCallTimeout();
 
                 final answerMap = Map<String, dynamic>.from(answerData as Map);
-                print("[WEBRTC_TRACE_8a] [$_platform] Answer parsed from RTDB | callId=$_callId | answerKeys=${answerMap.keys.toList()} | sdpLength=${answerMap['sdp']?.toString().length ?? 0} | type=${answerMap['type']}");
+                AppLogger.debug("[WEBRTC_TRACE_8a] [$_platform] Answer parsed from RTDB | callId=$_callId | answerKeys=${answerMap.keys.toList()} | sdpLength=${answerMap['sdp']?.toString().length ?? 0} | type=${answerMap['type']}");
                 var answer = RTCSessionDescription(
                   answerMap['sdp'],
                   answerMap['type'],
@@ -1274,15 +1329,15 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
                 AppLogger.debug(
                   "[CallScreen] [callId: $_callId] [read success] Setting remote description from receiver's answer SDP",
                 );
-                print("[WEBRTC_TRACE_9] [$_platform] setRemoteDescription(answer) STARTING | callId=$_callId | signalingState=${_peerConnection?.signalingState}");
+                AppLogger.debug("[WEBRTC_TRACE_9] [$_platform] setRemoteDescription(answer) STARTING | callId=$_callId | signalingState=${_peerConnection?.signalingState}");
                 try {
                   await _setRemoteDescriptionWithTrace(
                     answer,
                     source: 'outgoing-answer',
                   );
-                  print("[WEBRTC_TRACE_9] [$_platform] setRemoteDescription(answer) SUCCEEDED | callId=$_callId | signalingState=${_peerConnection?.signalingState} | iceConnectionState=${_peerConnection?.iceConnectionState} | connectionState=${_peerConnection?.connectionState}");
+                  AppLogger.debug("[WEBRTC_TRACE_9] [$_platform] setRemoteDescription(answer) SUCCEEDED | callId=$_callId | signalingState=${_peerConnection?.signalingState} | iceConnectionState=${_peerConnection?.iceConnectionState} | connectionState=${_peerConnection?.connectionState}");
                 } catch (e) {
-                  print("[WEBRTC_TRACE_9] [$_platform] setRemoteDescription(answer) FAILED | callId=$_callId | error=$e");
+                  AppLogger.debug("[WEBRTC_TRACE_9] [$_platform] setRemoteDescription(answer) FAILED | callId=$_callId | error=$e");
                   return;
                 }
                 _remoteAnswerApplied = true;
@@ -1290,7 +1345,7 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
                   "[CallScreen] [SET_REMOTE_DESCRIPTION_SUCCESS] Caller applied remote answer SDP successfully",
                 );
                 if (mounted) setState(() => _callStatus = 'Connecting...');
-                print("[WEBRTC_TRACE_DIAG] [$_platform] POST-ANSWER STATE DUMP | callId=$_callId | remoteDescriptionSet=$_remoteDescriptionSet | remoteAnswerApplied=$_remoteAnswerApplied | pendingIceCandidates=${_pendingRemoteIceCandidates.length} | signalingState=${_peerConnection?.signalingState} | connectionState=${_peerConnection?.connectionState} | iceConnectionState=${_peerConnection?.iceConnectionState}");
+                AppLogger.debug("[WEBRTC_TRACE_DIAG] [$_platform] POST-ANSWER STATE DUMP | callId=$_callId | remoteDescriptionSet=$_remoteDescriptionSet | remoteAnswerApplied=$_remoteAnswerApplied | pendingIceCandidates=${_pendingRemoteIceCandidates.length} | signalingState=${_peerConnection?.signalingState} | connectionState=${_peerConnection?.connectionState} | iceConnectionState=${_peerConnection?.iceConnectionState}");
                 AppLogger.debug(
                   "[CallScreen] [callId: $_callId] Remote description set from answer. Waiting for WebRTC connected state.",
                 );
@@ -1354,6 +1409,12 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
                 "[CallScreen] [callId: $_callId] [read success] Call status: ${callData['status']}",
               );
 
+              if (callData['status'] == 'ringing' &&
+                  _callStatus == 'Calling...' &&
+                  mounted) {
+                setState(() => _callStatus = 'Ringing...');
+              }
+
               if (callData['status'] == 'rejected' ||
                   callData['status'] == 'ended') {
                 AppLogger.debug(
@@ -1399,7 +1460,7 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
     });
 
     Map<String, dynamic>? offerPayload = widget.initialOffer;
-    print("[WEBRTC_TRACE_3a] [$_platform] Accept incoming call | callId=$_callId | hasInitialOffer=${widget.initialOffer != null} | initialOfferKeys=${widget.initialOffer?.keys.toList()} | sdpLength=${widget.initialOffer?['sdp']?.toString().length ?? 0}");
+    AppLogger.debug("[WEBRTC_TRACE_3a] [$_platform] Accept incoming call | callId=$_callId | hasInitialOffer=${widget.initialOffer != null} | initialOfferKeys=${widget.initialOffer?.keys.toList()} | sdpLength=${widget.initialOffer?['sdp']?.toString().length ?? 0}");
     if (offerPayload == null) {
       AppLogger.debug(
         "[CallScreen] [callId: $_callId] initialOffer missing, fetching current call offer from RTDB",
@@ -1425,9 +1486,9 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
       AppLogger.debug(
         "[CallScreen] [callId: $_callId] [read success] Initial offer SDP parsed successfully. Setting remote description.",
       );
-      print("[WEBRTC_TRACE_4] [$_platform] setRemoteDescription(offer) STARTING | callId=$_callId | offerType=${offer.type} | sdpLength=${offer.sdp?.length ?? 0} | signalingState=${_peerConnection?.signalingState}");
+      AppLogger.debug("[WEBRTC_TRACE_4] [$_platform] setRemoteDescription(offer) STARTING | callId=$_callId | offerType=${offer.type} | sdpLength=${offer.sdp?.length ?? 0} | signalingState=${_peerConnection?.signalingState}");
       await _setRemoteDescriptionWithTrace(offer, source: 'incoming-offer');
-      print("[WEBRTC_TRACE_4] [$_platform] setRemoteDescription(offer) SUCCEEDED | callId=$_callId | signalingState=${_peerConnection?.signalingState}");
+      AppLogger.debug("[WEBRTC_TRACE_4] [$_platform] setRemoteDescription(offer) SUCCEEDED | callId=$_callId | signalingState=${_peerConnection?.signalingState}");
       AppLogger.debug(
         "[CallScreen] [SET_REMOTE_DESCRIPTION_SUCCESS] Receiver applied remote offer SDP successfully",
       );
@@ -1448,10 +1509,10 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
         'optional': [],
       };
       RTCSessionDescription answer = await _peerConnection!.createAnswer(sdpConstraints);
-      print("[WEBRTC_TRACE_5] [$_platform] createAnswer() succeeded | callId=$_callId | type=${answer.type} | sdpLength=${answer.sdp?.length ?? 0}");
+      AppLogger.debug("[WEBRTC_TRACE_5] [$_platform] createAnswer() succeeded | callId=$_callId | type=${answer.type} | sdpLength=${answer.sdp?.length ?? 0}");
       AppLogger.debug("[DEBUG_LOG] createAnswer() succeeded");
       await _peerConnection!.setLocalDescription(answer);
-      print("[WEBRTC_TRACE_6] [$_platform] setLocalDescription(answer) succeeded | callId=$_callId | signalingState=${_peerConnection?.signalingState}");
+      AppLogger.debug("[WEBRTC_TRACE_6] [$_platform] setLocalDescription(answer) succeeded | callId=$_callId | signalingState=${_peerConnection?.signalingState}");
       AppLogger.debug("[DEBUG_LOG] setLocalDescription() succeeded for Answer");
       AppLogger.debug(
         "[CallScreen] [ANSWER_CREATED] WebRTC answer generated and local description set.",
@@ -1462,18 +1523,18 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
       );
       try {
         final answerPayload = answer.toMap();
-        print("[WEBRTC_TRACE_7] [$_platform] Uploading answer to RTDB | callId=$_callId | path=/calls/$_callId | answerKeys=${answerPayload.keys.toList()} | sdpLength=${answerPayload['sdp']?.toString().length ?? 0} | type=${answerPayload['type']}");
+        AppLogger.debug("[WEBRTC_TRACE_7] [$_platform] Uploading answer to RTDB | callId=$_callId | path=/calls/$_callId | answerKeys=${answerPayload.keys.toList()} | sdpLength=${answerPayload['sdp']?.toString().length ?? 0} | type=${answerPayload['type']}");
         await callService.acceptCall(
           _callId,
           currentUser.uid, // receiverUid
           answerPayload,
         );
-        print("[WEBRTC_TRACE_7] [$_platform] Answer uploaded to RTDB SUCCEEDED | callId=$_callId");
+        AppLogger.debug("[WEBRTC_TRACE_7] [$_platform] Answer uploaded to RTDB SUCCEEDED | callId=$_callId");
         AppLogger.debug(
           "[CallScreen] [ANSWER_WRITTEN] acceptCall completed successfully in RTDB.",
         );
       } catch (e) {
-        print("[WEBRTC_TRACE_7] [$_platform] Answer upload FAILED | callId=$_callId | error=$e");
+        AppLogger.debug("[WEBRTC_TRACE_7] [$_platform] Answer upload FAILED | callId=$_callId | error=$e");
         AppLogger.error(
           "[CallScreen] [callId: $_callId] [write failed] acceptCall failed: $e",
         );
@@ -1484,7 +1545,7 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
       // Start listening for remote ICE candidates AFTER local description (SDP Answer) is applied
       _listenForIceCandidates();
 
-      print("[WEBRTC_TRACE_DIAG] [$_platform] POST-ACCEPT STATE DUMP | callId=$_callId | remoteDescriptionSet=$_remoteDescriptionSet | remoteAnswerApplied=$_remoteAnswerApplied | pendingIceCandidates=${_pendingRemoteIceCandidates.length} | signalingState=${_peerConnection?.signalingState} | connectionState=${_peerConnection?.connectionState} | iceConnectionState=${_peerConnection?.iceConnectionState}");
+      AppLogger.debug("[WEBRTC_TRACE_DIAG] [$_platform] POST-ACCEPT STATE DUMP | callId=$_callId | remoteDescriptionSet=$_remoteDescriptionSet | remoteAnswerApplied=$_remoteAnswerApplied | pendingIceCandidates=${_pendingRemoteIceCandidates.length} | signalingState=${_peerConnection?.signalingState} | connectionState=${_peerConnection?.connectionState} | iceConnectionState=${_peerConnection?.iceConnectionState}");
       AppLogger.debug(
         "[CallScreen] [callId: $_callId] Answer sent to RTDB. Waiting for WebRTC connected state.",
       );
@@ -1544,7 +1605,7 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
             final data = snapshot.value;
             if (data != null && data is Map) {
               final candidateMap = Map<String, dynamic>.from(data);
-              print("[WEBRTC_TRACE_12_16] [$_platform] ICE candidate received from RTDB | callId=$_callId | remoteUid=${widget.otherParticipant.uid} | candidateKeys=${candidateMap.keys.toList()} | sdpMid=${candidateMap['sdpMid']} | sdpMLineIndex=${candidateMap['sdpMLineIndex'] ?? candidateMap['sdpMlineIndex']} | candidate=${candidateMap['candidate']?.toString().substring(0, (candidateMap['candidate']?.toString().length ?? 0) > 80 ? 80 : (candidateMap['candidate']?.toString().length ?? 0))}...");
+              AppLogger.debug("[WEBRTC_TRACE_12_16] [$_platform] ICE candidate received from RTDB | callId=$_callId | remoteUid=${widget.otherParticipant.uid} | candidateKeys=${candidateMap.keys.toList()} | sdpMid=${candidateMap['sdpMid']} | sdpMLineIndex=${candidateMap['sdpMLineIndex'] ?? candidateMap['sdpMlineIndex']} | candidate=${candidateMap['candidate']?.toString().substring(0, (candidateMap['candidate']?.toString().length ?? 0) > 80 ? 80 : (candidateMap['candidate']?.toString().length ?? 0))}...");
               AppLogger.debug("[DEBUG_LOG] ICE receive: ${candidateMap['candidate']}");
               AppLogger.debug(
                 "[CallScreen] [callId: $_callId] [ICE candidate read success] candidate data: ${candidateMap['candidate']?.toString().substring(0, candidateMap['candidate']!.toString().length > 30 ? 30 : candidateMap['candidate']!.toString().length)}...",
@@ -1573,6 +1634,21 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
   // ---------------------------------------------------------------------------
   Widget _buildFullscreenView() {
     final opacity = (!_isCallAccepted || _controlsVisible) ? 1.0 : 0.0;
+    final mediaQuery = MediaQuery.of(context);
+    final screenWidth = mediaQuery.size.width;
+    final screenHeight = mediaQuery.size.height;
+    final double pipWidth = 110.0;
+    final double pipHeight = 160.0;
+    final double minX = 16.0;
+    final double maxX = (screenWidth - pipWidth - 16.0).clamp(minX, double.infinity);
+    final double minY = mediaQuery.padding.top + 50.0;
+    final double maxY = (screenHeight - pipHeight - mediaQuery.padding.bottom - 110.0).clamp(minY, double.infinity);
+
+    _pipX ??= maxX;
+    _pipY ??= minY + 20.0;
+
+    final currentPipX = _pipX!.clamp(minX, maxX);
+    final currentPipY = _pipY!.clamp(minY, maxY);
 
     return PopScope(
       canPop: false,
@@ -1586,11 +1662,15 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
         body: GestureDetector(
         behavior: HitTestBehavior.translucent,
         onTap: () {
-          if (_isCallAccepted && widget.isVideo) {
+          if (widget.isVideo && _isGenuinelyConnected) {
             setState(() {
               _controlsVisible = !_controlsVisible;
             });
-            _resetControlsTimer();
+            if (_controlsVisible) {
+              _resetControlsTimer();
+            } else {
+              _controlsTimer?.cancel();
+            }
           }
         },
         child: Stack(
@@ -1613,44 +1693,67 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
                       ),
               ),
 
-            // Local video picture-in-picture (PiP)
+            // Local video picture-in-picture (PiP) - Draggable with snap-to-edge
             if (widget.isVideo && _isCallAccepted)
               Positioned(
-                right: 20,
-                top: 80, // Lower it slightly to not clash with top overlay
+                left: currentPipX,
+                top: currentPipY,
                 child: AnimatedOpacity(
-                  opacity: _controlsVisible
-                      ? 1.0
-                      : 0.8, // Keep it partially visible or fully visible
+                  opacity: _controlsVisible ? 1.0 : 0.85,
                   duration: const Duration(milliseconds: 300),
-                  child: Container(
-                    height: 150,
-                    width: 100,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: Colors.white30, width: 1.5),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.3),
-                          blurRadius: 8,
-                          offset: const Offset(0, 4),
-                        ),
-                      ],
-                    ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(10),
-                      child: _isVideoEnabled
-                          ? RTCVideoView(_localRenderer, mirror: true)
-                          : Container(
-                              color: Colors.black54,
-                              child: const Center(
-                                child: Icon(
-                                  Icons.videocam_off,
-                                  color: Colors.white,
-                                  size: 24,
+                  child: GestureDetector(
+                    onTap: () {
+                      setState(() => _isFrontCamera = !_isFrontCamera);
+                      _localStream?.getVideoTracks().forEach((track) {
+                        Helper.switchCamera(track);
+                      });
+                      _resetControlsTimer();
+                    },
+                    onPanUpdate: (details) {
+                      setState(() {
+                        _pipX = (_pipX! + details.delta.dx).clamp(minX, maxX);
+                        _pipY = (_pipY! + details.delta.dy).clamp(minY, maxY);
+                      });
+                    },
+                    onPanEnd: (details) {
+                      final midX = screenWidth / 2;
+                      setState(() {
+                        if ((_pipX! + pipWidth / 2) < midX) {
+                          _pipX = minX;
+                        } else {
+                          _pipX = maxX;
+                        }
+                      });
+                    },
+                    child: Container(
+                      height: pipHeight,
+                      width: pipWidth,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: Colors.white38, width: 1.5),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withOpacity(0.4),
+                            blurRadius: 8,
+                            offset: const Offset(0, 4),
+                          ),
+                        ],
+                      ),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: _isVideoEnabled
+                            ? RTCVideoView(_localRenderer, mirror: _isFrontCamera)
+                            : Container(
+                                color: Colors.black87,
+                                child: const Center(
+                                  child: Icon(
+                                    Icons.videocam_off,
+                                    color: Colors.white54,
+                                    size: 26,
+                                  ),
                                 ),
                               ),
-                            ),
+                      ),
                     ),
                   ),
                 ),
@@ -1823,28 +1926,81 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
                       ),
 
                     // --- ACTIVE CALL: WhatsApp-style controls ---
-                    if (_isCallAccepted)
-                      AnimatedOpacity(
-                        opacity: opacity,
-                        duration: const Duration(milliseconds: 300),
-                        child: IgnorePointer(
-                          ignoring: (widget.isVideo && !_controlsVisible),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                            children: [
-                              // 1. Video toggle button
-                              _buildCallAction(
-                                icon: _isVideoEnabled
-                                    ? Icons.videocam
-                                    : Icons.videocam_off,
-                                color: _isVideoEnabled
-                                    ? Colors.white24
-                                    : Colors.white,
-                                iconColor: _isVideoEnabled
-                                    ? Colors.white
-                                    : Colors.black,
-                                onTap: () {
-                                  if (widget.isVideo) {
+                    if (_isCallAccepted) ...[
+                      // Voice Call Controls Row (Always visible, clean, no video buttons)
+                      if (!widget.isVideo)
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                          children: [
+                            // 1. Mute button
+                            _buildCallAction(
+                              icon: _isMuted ? Icons.mic_off : Icons.mic,
+                              color: _isMuted ? Colors.white : Colors.white24,
+                              iconColor: _isMuted ? Colors.black : Colors.white,
+                              onTap: () {
+                                setState(() => _isMuted = !_isMuted);
+                                _localStream?.getAudioTracks().forEach((
+                                  track,
+                                ) {
+                                  track.enabled = !_isMuted;
+                                });
+                                CallManager.instance.updateMuteStatus(
+                                  _isMuted,
+                                );
+                              },
+                            ),
+                            // 2. Audio Route Selector (Speaker, Earpiece, Bluetooth)
+                            _buildCallAction(
+                              icon: _isSpeakerOn
+                                  ? Icons.volume_up
+                                  : Icons.phone_in_talk,
+                              color: _isSpeakerOn
+                                  ? Colors.white
+                                  : Colors.white24,
+                              iconColor: _isSpeakerOn
+                                  ? Colors.black
+                                  : Colors.white,
+                              onTap: () {
+                                _showAudioRouteSelector(context);
+                              },
+                            ),
+                            // 3. End call button (red, accessible)
+                            _buildCallAction(
+                              icon: Icons.call_end,
+                              color: Colors.red,
+                              iconColor: Colors.white,
+                              onTap: () async {
+                                AppLogger.debug(
+                                  "[CallScreen] End call button pressed (voice)",
+                                );
+                                await _leaveCallScreen();
+                              },
+                            ),
+                          ],
+                        ),
+
+                      // Video Call Controls Row (Auto-hiding after 5s)
+                      if (widget.isVideo)
+                        AnimatedOpacity(
+                          opacity: opacity,
+                          duration: const Duration(milliseconds: 300),
+                          child: IgnorePointer(
+                            ignoring: !_controlsVisible,
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                              children: [
+                                // 1. Video toggle button
+                                _buildCallAction(
+                                  icon: _isVideoEnabled
+                                      ? Icons.videocam
+                                      : Icons.videocam_off,
+                                  color: _isVideoEnabled
+                                      ? Colors.white24
+                                      : Colors.white,
+                                  iconColor: _isVideoEnabled
+                                      ? Colors.white
+                                      : Colors.black,
+                                  onTap: () {
                                     setState(
                                       () => _isVideoEnabled = !_isVideoEnabled,
                                     );
@@ -1852,15 +2008,14 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
                                       (t) => t.enabled = _isVideoEnabled,
                                     );
                                     _resetControlsTimer();
-                                  }
-                                },
-                              ),
-                              // 2. Camera Switch button
-                              _buildCallAction(
-                                icon: Icons.cameraswitch,
-                                color: Colors.white24,
-                                onTap: () {
-                                  if (widget.isVideo) {
+                                  },
+                                ),
+                                // 2. Camera Switch button
+                                _buildCallAction(
+                                  icon: Icons.cameraswitch,
+                                  color: Colors.white24,
+                                  iconColor: Colors.white,
+                                  onTap: () {
                                     setState(
                                       () => _isFrontCamera = !_isFrontCamera,
                                     );
@@ -1870,59 +2025,60 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
                                       Helper.switchCamera(track);
                                     });
                                     _resetControlsTimer();
-                                  }
-                                },
-                              ),
-                              // 3. Mute button
-                              _buildCallAction(
-                                icon: _isMuted ? Icons.mic_off : Icons.mic,
-                                color: _isMuted ? Colors.white : Colors.white24,
-                                iconColor: _isMuted
-                                    ? Colors.black
-                                    : Colors.white,
-                                onTap: () {
-                                  setState(() => _isMuted = !_isMuted);
-                                  _localStream?.getAudioTracks().forEach((
-                                    track,
-                                  ) {
-                                    track.enabled = !_isMuted;
-                                  });
-                                  CallManager.instance.updateMuteStatus(
-                                    _isMuted,
-                                  );
-                                  _resetControlsTimer();
-                                },
-                              ),
-                              // 4. Audio Route Selector (Speaker, Bluetooth, Earpiece)
-                              _buildCallAction(
-                                icon: _isSpeakerOn
-                                    ? Icons.volume_up
-                                    : Icons.bluetooth,
-                                color: _isSpeakerOn
-                                    ? Colors.white
-                                    : Colors.white24,
-                                iconColor: _isSpeakerOn
-                                    ? Colors.black
-                                    : Colors.white,
-                                onTap: () {
-                                  _showAudioRouteSelector(context);
-                                },
-                              ),
-                              // 5. End call button (red)
-                              _buildCallAction(
-                                icon: Icons.call_end,
-                                color: Colors.red,
-                                onTap: () async {
-                                  AppLogger.debug(
-                                    "[CallScreen] End call button pressed",
-                                  );
-                                  await _leaveCallScreen();
-                                },
-                              ),
-                            ],
+                                  },
+                                ),
+                                // 3. Mute button
+                                _buildCallAction(
+                                  icon: _isMuted ? Icons.mic_off : Icons.mic,
+                                  color: _isMuted ? Colors.white : Colors.white24,
+                                  iconColor: _isMuted
+                                      ? Colors.black
+                                      : Colors.white,
+                                  onTap: () {
+                                    setState(() => _isMuted = !_isMuted);
+                                    _localStream?.getAudioTracks().forEach((
+                                      track,
+                                    ) {
+                                      track.enabled = !_isMuted;
+                                    });
+                                    CallManager.instance.updateMuteStatus(
+                                      _isMuted,
+                                    );
+                                    _resetControlsTimer();
+                                  },
+                                ),
+                                // 4. Audio Route Selector (Speaker, Bluetooth, Earpiece)
+                                _buildCallAction(
+                                  icon: _isSpeakerOn
+                                      ? Icons.volume_up
+                                      : Icons.bluetooth,
+                                  color: _isSpeakerOn
+                                      ? Colors.white
+                                      : Colors.white24,
+                                  iconColor: _isSpeakerOn
+                                      ? Colors.black
+                                      : Colors.white,
+                                  onTap: () {
+                                    _showAudioRouteSelector(context);
+                                  },
+                                ),
+                                // 5. End call button (red)
+                                _buildCallAction(
+                                  icon: Icons.call_end,
+                                  color: Colors.red,
+                                  iconColor: Colors.white,
+                                  onTap: () async {
+                                    AppLogger.debug(
+                                      "[CallScreen] End call button pressed (video)",
+                                    );
+                                    await _leaveCallScreen();
+                                  },
+                                ),
+                              ],
+                            ),
                           ),
                         ),
-                      ),
+                    ],
                   ],
                 ),
               ),
@@ -1932,17 +2088,24 @@ class _CallScreenState extends State<CallScreen> with WidgetsBindingObserver {
               top: 50,
               left: 20,
               child: SafeArea(
-                child: CircleAvatar(
-                  backgroundColor: Colors.black45,
-                  radius: 20,
-                  child: IconButton(
-                    icon: const Icon(
-                      Icons.keyboard_arrow_down,
-                      color: Colors.white,
+                child: AnimatedOpacity(
+                  opacity: (!widget.isVideo || _controlsVisible) ? 1.0 : 0.0,
+                  duration: const Duration(milliseconds: 300),
+                  child: IgnorePointer(
+                    ignoring: widget.isVideo && !_controlsVisible,
+                    child: CircleAvatar(
+                      backgroundColor: Colors.black45,
+                      radius: 20,
+                      child: IconButton(
+                        icon: const Icon(
+                          Icons.keyboard_arrow_down,
+                          color: Colors.white,
+                        ),
+                        onPressed: () {
+                          CallManager.instance.minimize();
+                        },
+                      ),
                     ),
-                    onPressed: () {
-                      CallManager.instance.minimize();
-                    },
                   ),
                 ),
               ),
